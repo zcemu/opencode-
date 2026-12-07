@@ -1,13 +1,13 @@
 
 name: Build OpenCode Desktop Portable Windows
 
-'on':
+on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: Source branch or tag
+        description: "Source branch, tag or commit"
         required: true
-        default: dev
+        default: "dev"
         type: string
 
 permissions:
@@ -15,49 +15,31 @@ permissions:
 
 concurrency:
   group: opencode-portable-windows
-  cancel-in-progress: true
+  cancel-in-progress: false
 
 jobs:
   build:
-    name: Build Windows x64 Portable
     runs-on: windows-latest
-    timeout-minutes: 90
 
     env:
       OPENCODE_CHANNEL: dev
       OPENCODE_TARGET: windows-x64
 
     steps:
-      # --------------------------------------------------
-      # 1. Checkout source
-      # --------------------------------------------------
       - name: Checkout source
         uses: actions/checkout@v4
         with:
-          ref: ${{ inputs.source_ref }}
-          fetch-depth: 1
+          ref: ${{ inputs.source_ref || 'dev' }}
 
-      # --------------------------------------------------
-      # 2. Setup Bun
-      # --------------------------------------------------
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          bun install --frozen-lockfile
-
-          if ($LASTEXITCODE -ne 0) {
-            throw "Bun dependency installation failed."
-          }
+        run: bun install --frozen-lockfile
 
       # --------------------------------------------------
-      # 3. Apply portable DATA mode
+      # Portable mode
       # --------------------------------------------------
-
       - name: Apply portable mode
         shell: pwsh
         run: |
@@ -71,8 +53,7 @@ jobs:
 
           $source = [IO.File]::ReadAllText($configure).Replace("`r`n", "`n")
 
-          # Initialize portable paths BEFORE Electron initializes userData
-          # and before process.chdir(homedir()).
+          # Insert portable environment before homedir initialization.
           $chdirPattern = '(?m)^  try \{\n    process\.chdir\(homedir\(\)\)\n  \} catch \{\}$'
           $chdirRegex = [regex]::new($chdirPattern)
 
@@ -128,9 +109,7 @@ jobs:
             1
           )
 
-          # Replace the current userData initialization.
-          # Use the following comment as an ending anchor instead of
-          # matching the internal braces of upstream code.
+          # Replace Electron userData initialization.
           $userPattern = '(?ms)^  const testRoot = createTestRoot\(\)\n.*?(?=^  // Reads the settings store, so it runs once userData is set\.)'
           $userRegex = [regex]::new($userPattern)
 
@@ -181,6 +160,10 @@ jobs:
           # Preserve XDG_STATE_HOME in portable mode.
           $environment = "packages/desktop/src/main/lifecycle/environment.ts"
 
+          if (-not (Test-Path $environment)) {
+            throw "environment.ts not found."
+          }
+
           $envSource = [IO.File]::ReadAllText($environment).Replace("`r`n", "`n")
 
           $envPattern = '(?m)^(\s*)if \(!shellEnv\?\.XDG_STATE_HOME\) delete process\.env\.XDG_STATE_HOME$'
@@ -208,230 +191,198 @@ jobs:
           Write-Host "Portable environment patch completed."
 
       # --------------------------------------------------
-      # 4. Disable updater configuration
+      # Disable desktop updater config generation
       # --------------------------------------------------
-      - name: Prepare desktop packaging
+      - name: Prepare portable packaging
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $packScript = "packages/desktop/script/pack.ts"
+          $pack = "packages/desktop/script/pack.ts"
 
-          if (-not (Test-Path $packScript)) {
+          if (-not (Test-Path $pack)) {
             throw "pack.ts not found."
           }
 
-          $source = [IO.File]::ReadAllText($packScript).Replace("`r`n", "`n")
+          $source = [IO.File]::ReadAllText($pack).Replace("`r`n", "`n")
 
-          $pattern = '(?m)^  await writeUpdateConfig\(path\.join\(unpacked, "resources"\)\)\n'
+          $pattern = '(?m)^[ \t]*await writeUpdateConfig\(path\.join\(unpacked, "resources"\)\)\n'
           $regex = [regex]::new($pattern)
 
           if ($regex.Matches($source).Count -ne 1) {
-            throw "Could not locate Windows updater configuration generation."
+            throw "Could not uniquely locate writeUpdateConfig call."
           }
 
           $source = $regex.Replace($source, "", 1)
 
           [IO.File]::WriteAllText(
-            $packScript,
+            $pack,
             $source,
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Updater configuration disabled for portable build."
+          Write-Host "Portable packaging patch completed."
 
       # --------------------------------------------------
-      # 5. Build application
+      # Build
       # --------------------------------------------------
-      - name: Build Desktop
-        shell: pwsh
+      - name: Build OpenCode Desktop
         working-directory: packages/desktop
+        shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          Write-Host "Building OpenCode Desktop..."
-
           bun run build
-
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop build failed."
           }
 
-          Write-Host "Packaging Windows x64 application..."
-
           bun run pack
-
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop packaging failed."
           }
 
-          Write-Host "Desktop build completed."
-
       # --------------------------------------------------
-      # 6. Assemble portable ZIP
+      # Create portable ZIP
       # --------------------------------------------------
-      - name: Assemble portable ZIP
+      - name: Create portable ZIP
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $appDir = Join-Path $env:GITHUB_WORKSPACE "dist/desktop/app"
-          $stageDir = Join-Path $env:GITHUB_WORKSPACE "dist/portable-stage"
-          $zipPath = Join-Path $env:GITHUB_WORKSPACE "dist/OpenCode-Portable-Windows-x64.zip"
+          $workspace = $env:GITHUB_WORKSPACE
+          $appDir = Join-Path $workspace "dist/desktop/app"
+          $stage = Join-Path $workspace "dist/portable-stage"
+          $zip = Join-Path $workspace "dist/OpenCode-Portable-Windows-x64.zip"
 
-          if (-not (Test-Path -LiteralPath $appDir -PathType Container)) {
-            throw "Desktop application directory not found: $appDir"
+          if (-not (Test-Path $appDir)) {
+            throw "Packaged application directory not found: $appDir"
           }
 
-          # Verify packaged application.
-          $asar = Join-Path $appDir "resources/app.asar"
-
-          if (-not (Test-Path -LiteralPath $asar -PathType Leaf)) {
-            throw "resources/app.asar is missing."
+          if (Test-Path $stage) {
+            Remove-Item $stage -Recurse -Force
           }
 
-          # Clean staging directory.
-          if (Test-Path -LiteralPath $stageDir) {
-            Remove-Item -LiteralPath $stageDir -Recurse -Force
+          if (Test-Path $zip) {
+            Remove-Item $zip -Force
           }
 
-          New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-          # Copy application files without DATA and BIN.
-          # Use PowerShell instead of Robocopy to avoid exit-code 1
-          # being interpreted as a failed GitHub Actions step.
-          $items = Get-ChildItem -LiteralPath $appDir -Force
-
-          foreach ($item in $items) {
-            if ($item.Name -in @("DATA", "BIN")) {
-              Write-Host "Skipping persistent directory: $($item.Name)"
-              continue
+          # Copy application files, excluding user data directories.
+          Get-ChildItem -LiteralPath $appDir -Force |
+            Where-Object { $_.Name -notin @("DATA", "BIN") } |
+            ForEach-Object {
+              Copy-Item -LiteralPath $_.FullName -Destination $stage -Recurse -Force
             }
 
-            Copy-Item `
-              -LiteralPath $item.FullName `
-              -Destination $stageDir `
-              -Recurse `
-              -Force
+          # Verify essential application files.
+          $exe = Get-ChildItem -LiteralPath $stage -Filter "*.exe" -File |
+            Select-Object -First 1
 
-            if (-not $?) {
-              throw "Failed to copy: $($item.FullName)"
-            }
+          if (-not $exe) {
+            throw "No application EXE found in portable package."
           }
 
-          # Remove updater configuration if present.
-          $updateConfig = Join-Path $stageDir "resources/app-update.yml"
+          $asar = Join-Path $stage "resources/app.asar"
 
-          if (Test-Path -LiteralPath $updateConfig) {
-            Remove-Item -LiteralPath $updateConfig -Force
+          if (-not (Test-Path $asar)) {
+            throw "resources/app.asar not found."
           }
 
-          # Remove previous archive.
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
+          if ((Test-Path (Join-Path $stage "DATA")) -or
+              (Test-Path (Join-Path $stage "BIN"))) {
+            throw "DATA or BIN unexpectedly exists in the package."
           }
 
-          # Create ZIP.
           Compress-Archive `
-            -Path (Join-Path $stageDir "*") `
-            -DestinationPath $zipPath `
+            -Path (Join-Path $stage "*") `
+            -DestinationPath $zip `
             -CompressionLevel Optimal
 
-          if (-not (Test-Path -LiteralPath $zipPath -PathType Leaf)) {
-            throw "Portable ZIP creation failed."
+          if (-not (Test-Path $zip)) {
+            throw "ZIP creation failed."
           }
 
           # Verify ZIP contents.
           Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-          $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
+          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
 
           try {
-            $entries = $archive.Entries.FullName
+            $entries = @($archive.Entries | ForEach-Object { $_.FullName })
 
-            if ($entries | Where-Object {
-              $_ -match '^(DATA|BIN)(/|$)'
-            }) {
+            if (-not ($entries | Where-Object { $_ -match '\.exe$' })) {
+              throw "ZIP does not contain an EXE."
+            }
+
+            if (-not ($entries | Where-Object { $_ -eq "resources/app.asar" })) {
+              throw "ZIP does not contain resources/app.asar."
+            }
+
+            if ($entries | Where-Object { $_ -match '^(DATA|BIN)(/|$)' }) {
               throw "ZIP unexpectedly contains DATA or BIN."
-            }
-
-            if (-not ($entries | Where-Object {
-              $_ -eq "resources/app.asar"
-            })) {
-              throw "ZIP is missing resources/app.asar."
-            }
-
-            if (-not ($entries | Where-Object {
-              $_ -match '\.exe$'
-            })) {
-              throw "ZIP is missing the application executable."
             }
           }
           finally {
             $archive.Dispose()
           }
 
-          $zip = Get-Item -LiteralPath $zipPath
+          $size = (Get-Item $zip).Length / 1MB
 
-          Write-Host "Portable upgrade ZIP created successfully."
+          Write-Host "Portable ZIP created successfully."
           Write-Host "DATA and BIN excluded."
-          Write-Host "ZIP size: $([math]::Round($zip.Length / 1MB, 2)) MB"
+          Write-Host ("ZIP size: {0:N2} MB" -f $size)
 
       # --------------------------------------------------
-      # 7. Publish fixed portable Release
+      # Publish official GitHub Release
       # --------------------------------------------------
-      - name: Publish portable Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: portable-latest
           target_commitish: ${{ github.sha }}
           name: OpenCode Desktop Portable Windows x64
           body: |
-            OpenCode Desktop portable Windows x64.
+            OpenCode Desktop Portable for Windows x64.
 
             Installation:
-            - Extract the ZIP into any directory.
-            - Run OpenCode.exe.
-            - For upgrades, extract the new ZIP over the existing directory.
-            - Close OpenCode before upgrading.
+            1. Download and extract the ZIP.
+            2. Run the application EXE.
 
-            Persistent directories:
-            - DATA: configuration, credentials, sessions, cache and application data.
-            - BIN: optional portable tools.
+            Portable directories:
+            - DATA: configuration, sessions, cache and application data.
+            - BIN: reserved for user tools.
 
-            DATA and BIN are excluded from upgrade archives.
-            Automatic update configuration is disabled.
-
-            Source: ${{ inputs.source_ref }}
-            Commit: ${{ github.sha }}
+            Updating:
+            Extract the new version over the existing application directory.
+            Keep DATA and BIN untouched.
           files: dist/OpenCode-Portable-Windows-x64.zip
           overwrite_files: true
+          fail_on_unmatched_files: true
           draft: false
-          prerelease: true
-          make_latest: false
+          prerelease: false
+          make_latest: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # --------------------------------------------------
-      # 8. Build summary
+      # Summary
       # --------------------------------------------------
       - name: Build summary
+        if: success()
         shell: pwsh
         run: |
-          $ErrorActionPreference = "Stop"
-
-          $download = "https://github.com/${{ github.repository }}/releases/download/portable-latest/OpenCode-Portable-Windows-x64.zip"
+          $zip = "dist/OpenCode-Portable-Windows-x64.zip"
+          $size = (Get-Item $zip).Length / 1MB
 
           @"
-          ## OpenCode Desktop Portable
+          ## Portable build completed
 
-          Build completed successfully.
-
-          Source: ${{ inputs.source_ref }}
-
-          Commit: ${{ github.sha }}
-
-          Download:
-
-          $download
-          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
-
-          Write-Host "Workflow completed successfully."
+          - Source: `${{ inputs.source_ref }}`
+          - Platform: Windows x64
+          - Release tag: `portable-latest`
+          - Release type: Official release
+          - ZIP: `OpenCode-Portable-Windows-x64.zip`
+          - ZIP size: $([math]::Round($size, 2)) MB
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
