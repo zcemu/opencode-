@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       source_ref:
-        description: "Source branch, tag or commit"
+        description: "Official OpenCode source branch or tag"
         required: true
         default: "dev"
         type: string
@@ -26,21 +26,38 @@ jobs:
       OPENCODE_TARGET: windows-x64
 
     steps:
-      - name: Checkout source
+      # ================================================
+      # 1. Checkout official upstream source
+      # ================================================
+      - name: Checkout official OpenCode source
         uses: actions/checkout@v4
         with:
+          repository: anomalyco/opencode
           ref: ${{ inputs.source_ref || 'dev' }}
+          path: opencode-source
+          fetch-depth: 1
 
+      # ================================================
+      # 2. Setup Bun
+      # ================================================
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        working-directory: opencode-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          bun install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) {
+            throw "Dependency installation failed."
+          }
 
-      # --------------------------------------------------
-      # Portable mode
-      # --------------------------------------------------
+      # ================================================
+      # 3. Apply portable mode
+      # ================================================
       - name: Apply portable mode
+        working-directory: opencode-source
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -53,7 +70,7 @@ jobs:
 
           $source = [IO.File]::ReadAllText($configure).Replace("`r`n", "`n")
 
-          # Insert portable environment before homedir initialization.
+          # Insert portable initialization before homedir().
           $chdirPattern = '(?m)^  try \{\n    process\.chdir\(homedir\(\)\)\n  \} catch \{\}$'
           $chdirRegex = [regex]::new($chdirPattern)
 
@@ -190,10 +207,11 @@ jobs:
 
           Write-Host "Portable environment patch completed."
 
-      # --------------------------------------------------
-      # Disable desktop updater config generation
-      # --------------------------------------------------
+      # ================================================
+      # 4. Disable automatic updater configuration
+      # ================================================
       - name: Prepare portable packaging
+        working-directory: opencode-source
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -221,13 +239,13 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Portable packaging patch completed."
+          Write-Host "Updater configuration disabled for portable build."
 
-      # --------------------------------------------------
-      # Build
-      # --------------------------------------------------
+      # ================================================
+      # 5. Build desktop application
+      # ================================================
       - name: Build OpenCode Desktop
-        working-directory: packages/desktop
+        working-directory: opencode-source/packages/desktop
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -242,18 +260,18 @@ jobs:
             throw "Desktop packaging failed."
           }
 
-      # --------------------------------------------------
-      # Create portable ZIP
-      # --------------------------------------------------
+      # ================================================
+      # 6. Create portable ZIP
+      # ================================================
       - name: Create portable ZIP
+        working-directory: opencode-source
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
-          $workspace = $env:GITHUB_WORKSPACE
-          $appDir = Join-Path $workspace "dist/desktop/app"
-          $stage = Join-Path $workspace "dist/portable-stage"
-          $zip = Join-Path $workspace "dist/OpenCode-Portable-Windows-x64.zip"
+          $appDir = "dist/desktop/app"
+          $stage = "dist/portable-stage"
+          $zip = "dist/OpenCode-Portable-Windows-x64.zip"
 
           if (-not (Test-Path $appDir)) {
             throw "Packaged application directory not found: $appDir"
@@ -269,19 +287,19 @@ jobs:
 
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-          # Copy application files, excluding user data directories.
+          # Copy everything except DATA and BIN.
           Get-ChildItem -LiteralPath $appDir -Force |
             Where-Object { $_.Name -notin @("DATA", "BIN") } |
             ForEach-Object {
               Copy-Item -LiteralPath $_.FullName -Destination $stage -Recurse -Force
             }
 
-          # Verify essential application files.
-          $exe = Get-ChildItem -LiteralPath $stage -Filter "*.exe" -File |
+          # Verify application files.
+          $exe = Get-ChildItem -LiteralPath $stage -Filter "*.exe" -File -Recurse |
             Select-Object -First 1
 
           if (-not $exe) {
-            throw "No application EXE found in portable package."
+            throw "Application EXE not found."
           }
 
           $asar = Join-Path $stage "resources/app.asar"
@@ -295,19 +313,23 @@ jobs:
             throw "DATA or BIN unexpectedly exists in the package."
           }
 
-          Compress-Archive `
-            -Path (Join-Path $stage "*") `
-            -DestinationPath $zip `
-            -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            (Resolve-Path $stage).Path,
+            (Join-Path (Get-Location).Path $zip),
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
 
           if (-not (Test-Path $zip)) {
             throw "ZIP creation failed."
           }
 
           # Verify ZIP contents.
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-          $archive = [System.IO.Compression.ZipFile]::OpenRead($zip)
+          $archive = [System.IO.Compression.ZipFile]::OpenRead(
+            (Resolve-Path $zip).Path
+          )
 
           try {
             $entries = @($archive.Entries | ForEach-Object { $_.FullName })
@@ -334,30 +356,58 @@ jobs:
           Write-Host "DATA and BIN excluded."
           Write-Host ("ZIP size: {0:N2} MB" -f $size)
 
-      # --------------------------------------------------
-      # Publish official GitHub Release
-      # --------------------------------------------------
+      # ================================================
+      # 7. Record exact official source commit
+      # ================================================
+      - name: Prepare release notes
+        working-directory: opencode-source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $sha = git rev-parse HEAD
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not read official source commit."
+          }
+
+          $shortSha = $sha.Substring(0, 12)
+
+          @"
+          OpenCode Desktop Portable for Windows x64.
+
+          Source repository: https://github.com/anomalyco/opencode
+          Source branch: ${{ inputs.source_ref }}
+          Source commit: $sha
+
+          Portable directories:
+          - DATA: configuration, sessions, cache and application data.
+          - BIN: reserved for user tools.
+
+          Installation:
+          1. Download and extract the ZIP.
+          2. Run the application EXE.
+
+          Updating:
+          Extract the new ZIP over the existing application directory.
+          Keep DATA and BIN untouched.
+          "@ | Set-Content -Path "$env:GITHUB_WORKSPACE/release-notes.md" -Encoding utf8
+
+          "SOURCE_SHA=$sha" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "SOURCE_SHORT_SHA=$shortSha" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          Write-Host "Official source commit: $sha"
+
+      # ================================================
+      # 8. Publish official release to YOUR repository
+      # ================================================
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: portable-latest
-          target_commitish: ${{ github.sha }}
           name: OpenCode Desktop Portable Windows x64
-          body: |
-            OpenCode Desktop Portable for Windows x64.
-
-            Installation:
-            1. Download and extract the ZIP.
-            2. Run the application EXE.
-
-            Portable directories:
-            - DATA: configuration, sessions, cache and application data.
-            - BIN: reserved for user tools.
-
-            Updating:
-            Extract the new version over the existing application directory.
-            Keep DATA and BIN untouched.
-          files: dist/OpenCode-Portable-Windows-x64.zip
+          body_path: release-notes.md
+          files: opencode-source/dist/OpenCode-Portable-Windows-x64.zip
           overwrite_files: true
           fail_on_unmatched_files: true
           draft: false
@@ -366,23 +416,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # --------------------------------------------------
-      # Summary
-      # --------------------------------------------------
+      # ================================================
+      # 9. Build summary
+      # ================================================
       - name: Build summary
         if: success()
         shell: pwsh
         run: |
-          $zip = "dist/OpenCode-Portable-Windows-x64.zip"
+          $zip = "opencode-source/dist/OpenCode-Portable-Windows-x64.zip"
           $size = (Get-Item $zip).Length / 1MB
 
           @"
-          ## Portable build completed
+          ## OpenCode Portable build completed
 
-          - Source: `${{ inputs.source_ref }}`
+          - Source repository: anomalyco/opencode
+          - Source branch: `${{ inputs.source_ref }}`
+          - Source commit: `$env:SOURCE_SHA`
+          - Source short commit: `$env:SOURCE_SHORT_SHA`
           - Platform: Windows x64
-          - Release tag: `portable-latest`
+          - Release tag: portable-latest
           - Release type: Official release
-          - ZIP: `OpenCode-Portable-Windows-x64.zip`
+          - ZIP: OpenCode-Portable-Windows-x64.zip
           - ZIP size: $([math]::Round($size, 2)) MB
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
