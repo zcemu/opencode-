@@ -28,12 +28,18 @@ jobs:
       OPENCODE_TARGET: windows-x64
 
     steps:
+      # --------------------------------------------------
+      # 1. Checkout source
+      # --------------------------------------------------
       - name: Checkout source
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.source_ref }}
           fetch-depth: 1
 
+      # --------------------------------------------------
+      # 2. Setup Bun
+      # --------------------------------------------------
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
@@ -41,78 +47,100 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           bun install --frozen-lockfile
+
           if ($LASTEXITCODE -ne 0) {
             throw "Bun dependency installation failed."
           }
 
+      # --------------------------------------------------
+      # 3. Apply portable DATA mode
+      # --------------------------------------------------
       - name: Apply portable mode
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $configure = "packages/desktop/src/main/lifecycle/configure.ts"
+
+          if (-not (Test-Path $configure)) {
+            throw "configure.ts not found."
+          }
+
           $source = [IO.File]::ReadAllText($configure).Replace("`r`n", "`n")
 
-          $pattern = '(?ms)^  const testRoot = createTestRoot\(\)\n.*?^  // Reads the settings store, so it runs once userData is set\.\n'
+          # Match the current upstream userData initialization.
+          $pattern = '(?ms)^  const testRoot = createTestRoot\(\)\n  const customUserData = debugBuild\(build\) && !testRoot \? process\.env\.OPENCODE_DESKTOP_USER_DATA : undefined\n  app\.setPath\(\n    "userData",\n    customUserData \?\? \(testRoot \? path\.join\(testRoot, "desktop"\) : path\.join\(app\.getPath\("appData"\), APP_ID\)\),\n  \)\n\n  if \(customUserData\) \{\n    app\.setPath\("sessionData", path\.join\(customUserData, "session"\)\)\n  \)'
+
           $regex = [regex]::new($pattern)
 
           if ($regex.Matches($source).Count -ne 1) {
-            throw "Could not uniquely locate the userData section in configure.ts."
+            throw "Could not uniquely locate the current userData initialization. Upstream source may have changed."
           }
 
           $replacement = @'
-          const testRoot = createTestRoot()
-          const portableRoot = app.isPackaged && !testRoot ? path.dirname(process.execPath) : undefined
+            const testRoot = createTestRoot()
+            const portableRoot = app.isPackaged && !testRoot
+              ? path.dirname(process.execPath)
+              : undefined
 
-          if (portableRoot) {
-            const portableData = path.join(portableRoot, "DATA")
-            const dirs = {
-              config: path.join(portableData, "config"),
-              data: path.join(portableData, "data"),
-              cache: path.join(portableData, "cache"),
-              state: path.join(portableData, "state"),
-              desktop: path.join(portableData, "desktop"),
-              session: path.join(portableData, "session"),
-              appData: path.join(portableData, "appdata"),
-              roaming: path.join(portableData, "roaming"),
-              local: path.join(portableData, "local"),
-              temp: path.join(portableData, "temp"),
+            if (portableRoot) {
+              const portableData = path.join(portableRoot, "DATA")
+
+              const dirs = {
+                config: path.join(portableData, "config"),
+                data: path.join(portableData, "data"),
+                cache: path.join(portableData, "cache"),
+                state: path.join(portableData, "state"),
+                desktop: path.join(portableData, "desktop"),
+                session: path.join(portableData, "session"),
+                appData: path.join(portableData, "appdata"),
+                roaming: path.join(portableData, "roaming"),
+                local: path.join(portableData, "local"),
+                temp: path.join(portableData, "temp"),
+              }
+
+              for (const dir of Object.values(dirs)) {
+                mkdirSync(dir, { recursive: true })
+              }
+
+              Object.assign(process.env, {
+                OPENCODE_PORTABLE_HOME: portableData,
+                HOME: portableData,
+                USERPROFILE: portableData,
+                XDG_CONFIG_HOME: dirs.config,
+                XDG_DATA_HOME: dirs.data,
+                XDG_CACHE_HOME: dirs.cache,
+                XDG_STATE_HOME: dirs.state,
+                APPDATA: dirs.roaming,
+                LOCALAPPDATA: dirs.local,
+                TEMP: dirs.temp,
+                TMP: dirs.temp,
+              })
+
+              app.setPath("appData", dirs.appData)
+              app.setPath("userData", dirs.desktop)
+              app.setPath("sessionData", dirs.session)
+              app.setPath("temp", dirs.temp)
+            } else {
+              const customUserData = debugBuild(build) && !testRoot
+                ? process.env.OPENCODE_DESKTOP_USER_DATA
+                : undefined
+
+              app.setPath(
+                "userData",
+                customUserData ?? (
+                  testRoot
+                    ? path.join(testRoot, "desktop")
+                    : path.join(app.getPath("appData"), APP_ID)
+                ),
+              )
+
+              if (customUserData) {
+                app.setPath("sessionData", path.join(customUserData, "session"))
+              }
             }
-
-            for (const dir of Object.values(dirs)) {
-              mkdirSync(dir, { recursive: true })
-            }
-
-            Object.assign(process.env, {
-              OPENCODE_PORTABLE_HOME: portableData,
-              XDG_CONFIG_HOME: dirs.config,
-              XDG_DATA_HOME: dirs.data,
-              XDG_CACHE_HOME: dirs.cache,
-              XDG_STATE_HOME: dirs.state,
-              APPDATA: dirs.roaming,
-              LOCALAPPDATA: dirs.local,
-              TEMP: dirs.temp,
-              TMP: dirs.temp,
-            })
-
-            app.setPath("appData", dirs.appData)
-            app.setPath("userData", dirs.desktop)
-            app.setPath("sessionData", dirs.session)
-            app.setPath("temp", dirs.temp)
-          } else {
-            const customUserData = debugBuild(build) && !testRoot ? process.env.OPENCODE_DESKTOP_USER_DATA : undefined
-            app.setPath(
-              "userData",
-              customUserData ?? (testRoot ? path.join(testRoot, "desktop") : path.join(app.getPath("appData"), APP_ID)),
-            )
-
-            if (customUserData) {
-              app.setPath("sessionData", path.join(customUserData, "session"))
-            }
-          }
-
-          // Reads the settings store, so it runs once userData is set.
           '@
 
           $source = $regex.Replace(
@@ -124,16 +152,28 @@ jobs:
             1
           )
 
-          [IO.File]::WriteAllText($configure, $source, [System.Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText(
+            $configure,
+            $source,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
+          Write-Host "Portable DATA configuration applied."
+
+          # Preserve portable XDG_STATE_HOME during environment initialization.
           $environment = "packages/desktop/src/main/lifecycle/environment.ts"
+
+          if (-not (Test-Path $environment)) {
+            throw "environment.ts not found."
+          }
+
           $envSource = [IO.File]::ReadAllText($environment).Replace("`r`n", "`n")
 
           $envPattern = '(?m)^(\s*)if \(!shellEnv\?\.XDG_STATE_HOME\) delete process\.env\.XDG_STATE_HOME$'
           $envRegex = [regex]::new($envPattern)
 
           if ($envRegex.Matches($envSource).Count -ne 1) {
-            throw "Could not locate XDG_STATE_HOME cleanup in environment.ts."
+            throw "Could not locate XDG_STATE_HOME cleanup."
           }
 
           $envSource = $envRegex.Replace(
@@ -145,47 +185,77 @@ jobs:
             1
           )
 
-          [IO.File]::WriteAllText($environment, $envSource, [System.Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText(
+            $environment,
+            $envSource,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
-          Write-Host "Portable mode patch completed."
+          Write-Host "Portable environment configuration applied."
 
+      # --------------------------------------------------
+      # 4. Disable updater configuration
+      # --------------------------------------------------
       - name: Prepare desktop packaging
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
 
           $packScript = "packages/desktop/script/pack.ts"
+
+          if (-not (Test-Path $packScript)) {
+            throw "pack.ts not found."
+          }
+
           $source = [IO.File]::ReadAllText($packScript).Replace("`r`n", "`n")
 
           $pattern = '(?m)^  await writeUpdateConfig\(path\.join\(unpacked, "resources"\)\)\n'
           $regex = [regex]::new($pattern)
 
           if ($regex.Matches($source).Count -ne 1) {
-            throw "Could not uniquely locate the Windows update-config generation in pack.ts."
+            throw "Could not locate Windows updater configuration generation."
           }
 
           $source = $regex.Replace($source, "", 1)
 
-          [IO.File]::WriteAllText($packScript, $source, [System.Text.UTF8Encoding]::new($false))
+          [IO.File]::WriteAllText(
+            $packScript,
+            $source,
+            [System.Text.UTF8Encoding]::new($false)
+          )
 
-          Write-Host "Portable packaging preparation completed."
+          Write-Host "Updater configuration disabled for portable build."
 
+      # --------------------------------------------------
+      # 5. Build application
+      # --------------------------------------------------
       - name: Build Desktop
         shell: pwsh
         working-directory: packages/desktop
         run: |
           $ErrorActionPreference = "Stop"
 
+          Write-Host "Building OpenCode Desktop..."
+
           bun run build
+
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop build failed."
           }
 
+          Write-Host "Packaging Windows x64 application..."
+
           bun run pack
+
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop packaging failed."
           }
 
+          Write-Host "Desktop build completed."
+
+      # --------------------------------------------------
+      # 6. Assemble portable ZIP
+      # --------------------------------------------------
       - name: Assemble portable ZIP
         shell: pwsh
         run: |
@@ -196,40 +266,58 @@ jobs:
           $zipPath = Join-Path $env:GITHUB_WORKSPACE "dist/OpenCode-Portable-Windows-x64.zip"
 
           if (-not (Test-Path -LiteralPath $appDir -PathType Container)) {
-            throw "Missing desktop application directory: $appDir"
+            throw "Desktop application directory not found: $appDir"
           }
 
+          # Verify packaged application.
           $asar = Join-Path $appDir "resources/app.asar"
 
           if (-not (Test-Path -LiteralPath $asar -PathType Leaf)) {
-            throw "resources/app.asar was not found. Desktop packaging is incomplete."
+            throw "resources/app.asar is missing."
           }
 
-          Write-Host "Application resources verified."
-
+          # Clean staging directory.
           if (Test-Path -LiteralPath $stageDir) {
             Remove-Item -LiteralPath $stageDir -Recurse -Force
           }
 
           New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-          # Exclude persistent user directories from upgrade ZIP.
-          robocopy $appDir $stageDir /E /XD DATA BIN /R:2 /W:2
+          # Copy application files without DATA and BIN.
+          # Use PowerShell instead of Robocopy to avoid exit-code 1
+          # being interpreted as a failed GitHub Actions step.
+          $items = Get-ChildItem -LiteralPath $appDir -Force
 
-          if ($LASTEXITCODE -ge 8) {
-            throw "Robocopy failed with exit code $LASTEXITCODE"
+          foreach ($item in $items) {
+            if ($item.Name -in @("DATA", "BIN")) {
+              Write-Host "Skipping persistent directory: $($item.Name)"
+              continue
+            }
+
+            Copy-Item `
+              -LiteralPath $item.FullName `
+              -Destination $stageDir `
+              -Recurse `
+              -Force
+
+            if (-not $?) {
+              throw "Failed to copy: $($item.FullName)"
+            }
           }
 
+          # Remove updater configuration if present.
           $updateConfig = Join-Path $stageDir "resources/app-update.yml"
 
           if (Test-Path -LiteralPath $updateConfig) {
             Remove-Item -LiteralPath $updateConfig -Force
           }
 
+          # Remove previous archive.
           if (Test-Path -LiteralPath $zipPath) {
             Remove-Item -LiteralPath $zipPath -Force
           }
 
+          # Create ZIP.
           Compress-Archive `
             -Path (Join-Path $stageDir "*") `
             -DestinationPath $zipPath `
@@ -239,18 +327,30 @@ jobs:
             throw "Portable ZIP creation failed."
           }
 
+          # Verify ZIP contents.
           Add-Type -AssemblyName System.IO.Compression.FileSystem
+
           $archive = [System.IO.Compression.ZipFile]::OpenRead($zipPath)
 
           try {
             $entries = $archive.Entries.FullName
 
-            if ($entries | Where-Object { $_ -match '^(DATA|BIN)/' }) {
+            if ($entries | Where-Object {
+              $_ -match '^(DATA|BIN)(/|$)'
+            }) {
               throw "ZIP unexpectedly contains DATA or BIN."
             }
 
-            if (-not ($entries | Where-Object { $_ -eq "resources/app.asar" })) {
+            if (-not ($entries | Where-Object {
+              $_ -eq "resources/app.asar"
+            })) {
               throw "ZIP is missing resources/app.asar."
+            }
+
+            if (-not ($entries | Where-Object {
+              $_ -match '\.exe$'
+            })) {
+              throw "ZIP is missing the application executable."
             }
           }
           finally {
@@ -263,6 +363,9 @@ jobs:
           Write-Host "DATA and BIN excluded."
           Write-Host "ZIP size: $([math]::Round($zip.Length / 1MB, 2)) MB"
 
+      # --------------------------------------------------
+      # 7. Publish fixed portable Release
+      # --------------------------------------------------
       - name: Publish portable Release
         uses: softprops/action-gh-release@v2
         with:
@@ -270,14 +373,20 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: OpenCode Desktop Portable Windows x64
           body: |
-            OpenCode Desktop portable Windows x64 build.
+            OpenCode Desktop portable Windows x64.
 
-            - Extract the ZIP over the existing installation to upgrade.
-            - DATA and BIN are excluded from the ZIP and remain untouched.
-            - Portable data directory: DATA
-            - Optional tools directory: BIN
-            - No official installer.
-            - Automatic update feed configuration removed.
+            Installation:
+            - Extract the ZIP into any directory.
+            - Run OpenCode.exe.
+            - For upgrades, extract the new ZIP over the existing directory.
+            - Close OpenCode before upgrading.
+
+            Persistent directories:
+            - DATA: configuration, credentials, sessions, cache and application data.
+            - BIN: optional portable tools.
+
+            DATA and BIN are excluded from upgrade archives.
+            Automatic update configuration is disabled.
 
             Source: ${{ inputs.source_ref }}
             Commit: ${{ github.sha }}
@@ -287,15 +396,20 @@ jobs:
           prerelease: true
           make_latest: false
 
+      # --------------------------------------------------
+      # 8. Build summary
+      # --------------------------------------------------
       - name: Build summary
         shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
+
           $download = "https://github.com/${{ github.repository }}/releases/download/portable-latest/OpenCode-Portable-Windows-x64.zip"
 
           @"
           ## OpenCode Desktop Portable
 
-          Build completed.
+          Build completed successfully.
 
           Source: ${{ inputs.source_ref }}
 
@@ -305,3 +419,5 @@ jobs:
 
           $download
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8
+
+          Write-Host "Workflow completed successfully."
