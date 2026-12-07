@@ -57,6 +57,7 @@ jobs:
       # --------------------------------------------------
       # 3. Apply portable DATA mode
       # --------------------------------------------------
+
       - name: Apply portable mode
         shell: pwsh
         run: |
@@ -70,38 +71,34 @@ jobs:
 
           $source = [IO.File]::ReadAllText($configure).Replace("`r`n", "`n")
 
-          # Match the current upstream userData initialization.
-          $pattern = '(?ms)^  const testRoot = createTestRoot\(\)\n  const customUserData = debugBuild\(build\) && !testRoot \? process\.env\.OPENCODE_DESKTOP_USER_DATA : undefined\n  app\.setPath\(\n    "userData",\n    customUserData \?\? \(testRoot \? path\.join\(testRoot, "desktop"\) : path\.join\(app\.getPath\("appData"\), APP_ID\)\),\n  \)\n\n  if \(customUserData\) \{\n    app\.setPath\("sessionData", path\.join\(customUserData, "session"\)\)\n  \)'
+          # Initialize portable paths BEFORE Electron initializes userData
+          # and before process.chdir(homedir()).
+          $chdirPattern = '(?m)^  try \{\n    process\.chdir\(homedir\(\)\)\n  \} catch \{\}$'
+          $chdirRegex = [regex]::new($chdirPattern)
 
-          $regex = [regex]::new($pattern)
-
-          if ($regex.Matches($source).Count -ne 1) {
-            throw "Could not uniquely locate the current userData initialization. Upstream source may have changed."
+          if ($chdirRegex.Matches($source).Count -ne 1) {
+            throw "Could not locate homedir initialization."
           }
 
-          $replacement = @'
-            const testRoot = createTestRoot()
-            const portableRoot = app.isPackaged && !testRoot
-              ? path.dirname(process.execPath)
-              : undefined
+          $portableInit = @'
+            const portableRoot = app.isPackaged ? path.dirname(process.execPath) : undefined
+            const portableData = portableRoot ? path.join(portableRoot, "DATA") : undefined
 
-            if (portableRoot) {
-              const portableData = path.join(portableRoot, "DATA")
+            const portableDirs = portableData ? {
+              config: path.join(portableData, "config"),
+              data: path.join(portableData, "data"),
+              cache: path.join(portableData, "cache"),
+              state: path.join(portableData, "state"),
+              desktop: path.join(portableData, "desktop"),
+              session: path.join(portableData, "session"),
+              appData: path.join(portableData, "appdata"),
+              roaming: path.join(portableData, "roaming"),
+              local: path.join(portableData, "local"),
+              temp: path.join(portableData, "temp"),
+            } : undefined
 
-              const dirs = {
-                config: path.join(portableData, "config"),
-                data: path.join(portableData, "data"),
-                cache: path.join(portableData, "cache"),
-                state: path.join(portableData, "state"),
-                desktop: path.join(portableData, "desktop"),
-                session: path.join(portableData, "session"),
-                appData: path.join(portableData, "appdata"),
-                roaming: path.join(portableData, "roaming"),
-                local: path.join(portableData, "local"),
-                temp: path.join(portableData, "temp"),
-              }
-
-              for (const dir of Object.values(dirs)) {
+            if (portableData && portableDirs) {
+              for (const dir of Object.values(portableDirs)) {
                 mkdirSync(dir, { recursive: true })
               }
 
@@ -109,45 +106,66 @@ jobs:
                 OPENCODE_PORTABLE_HOME: portableData,
                 HOME: portableData,
                 USERPROFILE: portableData,
-                XDG_CONFIG_HOME: dirs.config,
-                XDG_DATA_HOME: dirs.data,
-                XDG_CACHE_HOME: dirs.cache,
-                XDG_STATE_HOME: dirs.state,
-                APPDATA: dirs.roaming,
-                LOCALAPPDATA: dirs.local,
-                TEMP: dirs.temp,
-                TMP: dirs.temp,
+                XDG_CONFIG_HOME: portableDirs.config,
+                XDG_DATA_HOME: portableDirs.data,
+                XDG_CACHE_HOME: portableDirs.cache,
+                XDG_STATE_HOME: portableDirs.state,
+                APPDATA: portableDirs.roaming,
+                LOCALAPPDATA: portableDirs.local,
+                TEMP: portableDirs.temp,
+                TMP: portableDirs.temp,
               })
+            }
 
-              app.setPath("appData", dirs.appData)
-              app.setPath("userData", dirs.desktop)
-              app.setPath("sessionData", dirs.session)
-              app.setPath("temp", dirs.temp)
+          '@
+
+          $source = $chdirRegex.Replace(
+            $source,
+            [System.Text.RegularExpressions.MatchEvaluator]{
+              param($match)
+              return $portableInit + $match.Value
+            },
+            1
+          )
+
+          # Replace the current userData initialization.
+          # Use the following comment as an ending anchor instead of
+          # matching the internal braces of upstream code.
+          $userPattern = '(?ms)^  const testRoot = createTestRoot\(\)\n.*?(?=^  // Reads the settings store, so it runs once userData is set\.)'
+          $userRegex = [regex]::new($userPattern)
+
+          if ($userRegex.Matches($source).Count -ne 1) {
+            throw "Could not locate userData initialization."
+          }
+
+          $userReplacement = @'
+            const testRoot = createTestRoot()
+
+            if (portableDirs && !testRoot) {
+              app.setPath("appData", portableDirs.appData)
+              app.setPath("userData", portableDirs.desktop)
+              app.setPath("sessionData", portableDirs.session)
+              app.setPath("temp", portableDirs.temp)
             } else {
-              const customUserData = debugBuild(build) && !testRoot
-                ? process.env.OPENCODE_DESKTOP_USER_DATA
-                : undefined
+              const customUserData = debugBuild(build) && !testRoot ? process.env.OPENCODE_DESKTOP_USER_DATA : undefined
 
               app.setPath(
                 "userData",
-                customUserData ?? (
-                  testRoot
-                    ? path.join(testRoot, "desktop")
-                    : path.join(app.getPath("appData"), APP_ID)
-                ),
+                customUserData ?? (testRoot ? path.join(testRoot, "desktop") : path.join(app.getPath("appData"), APP_ID)),
               )
 
               if (customUserData) {
                 app.setPath("sessionData", path.join(customUserData, "session"))
               }
             }
+
           '@
 
-          $source = $regex.Replace(
+          $source = $userRegex.Replace(
             $source,
             [System.Text.RegularExpressions.MatchEvaluator]{
               param($match)
-              return $replacement
+              return $userReplacement
             },
             1
           )
@@ -158,14 +176,10 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Portable DATA configuration applied."
+          Write-Host "Portable configure.ts patch completed."
 
-          # Preserve portable XDG_STATE_HOME during environment initialization.
+          # Preserve XDG_STATE_HOME in portable mode.
           $environment = "packages/desktop/src/main/lifecycle/environment.ts"
-
-          if (-not (Test-Path $environment)) {
-            throw "environment.ts not found."
-          }
 
           $envSource = [IO.File]::ReadAllText($environment).Replace("`r`n", "`n")
 
@@ -191,7 +205,7 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Portable environment configuration applied."
+          Write-Host "Portable environment patch completed."
 
       # --------------------------------------------------
       # 4. Disable updater configuration
