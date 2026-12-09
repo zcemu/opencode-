@@ -405,6 +405,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: portable-latest
+          target_commitish: ${{ github.sha }}
           name: OpenCode Desktop Portable Windows x64
           body_path: release-notes.md
           files: opencode-source/dist/OpenCode-Portable-Windows-x64.zip
