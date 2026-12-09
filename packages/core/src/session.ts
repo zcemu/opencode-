@@ -298,6 +298,7 @@ const layer = Layer.effect(
     const instances = yield* Instance.Service
     const moves = yield* SessionMove.Service
     const jobs = yield* Job.Service
+    const repl = yield* CodeModeRepl.Service
     const environments = yield* SessionEnvironment.Service
     const locations = yield* LocationServiceMap.Service
     const sessions = yield* Session.make()
@@ -391,9 +392,8 @@ const layer = Layer.effect(
             }),
           )
           .pipe(Effect.orDie)
-        // The fork adopts the parent's newest instruction values rather than the
-        // values in effect at the boundary; copied history may contain frozen
-        // instruction-update text the initial baseline already reflects.
+        // The projector seeds the fork from the parent's instruction state at the boundary when it can; these newest
+        // values are its fallback.
         // The parent's location, not the caller's, decides whether the copy's media is stored as blobs.
         const media = yield* mediaBlob(parent)
         yield* bus
@@ -557,6 +557,10 @@ const layer = Layer.effect(
         yield* result.get(sessionID)
         const backgrounded = yield* jobs.backgroundAll({ sessionID })
         if (backgrounded.length === 0) return
+        const active = new Set(repl.activeRuns(sessionID))
+        for (const job of backgrounded) {
+          if (job.type === "codemode" && active.has(job.id)) repl.markBackground(sessionID, job.id)
+        }
         yield* result
           .synthetic({
             sessionID,
@@ -576,9 +580,22 @@ const layer = Layer.effect(
       interrupt: sessions.operations.interrupt,
       revert: {
         stage: (input) =>
-          Effect.gen(function* () {
-            for (const runID of CodeModeRepl.backgroundRuns(input.sessionID)) yield* jobs.cancel(runID)
-            return yield* sessions.operations.revert.stage(input.sessionID, input)
+          sessions.operations.revert.stage(input.sessionID, {
+            messageID: input.messageID,
+            files: input.files,
+            beforeRestore: Effect.gen(function* () {
+              const active = new Set(repl.activeRuns(input.sessionID))
+              const ids = new Set(repl.backgroundRuns(input.sessionID))
+              for (const recovery of yield* jobs.runningBackground) {
+                if (
+                  recovery.kind === "codemode" &&
+                  recovery.sessionID === input.sessionID &&
+                  active.has(recovery.jobID)
+                )
+                  ids.add(recovery.jobID)
+              }
+              yield* Effect.forEach(ids, (runID) => jobs.cancel(runID), { discard: true })
+            }),
           }),
         clear: sessions.operations.revert.clear,
         commit: sessions.operations.revert.commit,
@@ -593,6 +610,7 @@ export const node: LayerNode.Provider<Service, never, typeof Node.tags.values.gl
   service: Service,
   layer,
   deps: [
+    CodeModeRepl.node,
     Job.node,
     SessionEnvironment.node,
     Database.node,

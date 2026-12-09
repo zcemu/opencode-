@@ -140,6 +140,7 @@ const publishSessionUsage = Effect.fn("SessionProjector.publishUsage")(function*
 
 const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
   db: DatabaseService,
+  repl: CodeModeRepl.Interface,
   event: typeof SessionEvent.Forked.Type,
 ) {
   const parent = yield* db
@@ -336,9 +337,21 @@ const projectFork = Effect.fn("SessionProjector.projectFork")(function* (
     cursor = rows.at(-1)!.seq
   }
   if (copiedSeq !== undefined) yield* Bus.reserveSequence(db, event.data.sessionID, copiedSeq)
-  yield* CodeModeRepl.fork(db, event.data.parentID, event.data.sessionID, copiedSeq)
-  if (event.data.instructions)
-    yield* InstructionState.initialize(db, event.data.sessionID, event.durable.seq, event.data.instructions)
+  yield* repl.fork(db, event.data.parentID, event.data.sessionID, copiedSeq)
+  if (event.data.instructions) {
+    // The parent's state through the copied history keeps the fork's prompt identical to the parent's, so it reuses the
+    // parent's prompt cache. Before the parent's last compaction that state is gone; the newest values then supersede
+    // every copied notice instead.
+    const epoch = copiedSeq === undefined ? undefined : yield* InstructionState.at(db, event.data.parentID, copiedSeq)
+    yield* epoch
+      ? InstructionState.initialize(db, event.data.sessionID, epoch.epochStart, epoch.initial, epoch)
+      : InstructionState.initialize(
+          db,
+          event.data.sessionID,
+          Math.max(event.durable.seq, (copiedSeq ?? -1) + 1),
+          event.data.instructions,
+        )
+  }
 })
 
 /**
@@ -891,6 +904,7 @@ const layer = Layer.effectDiscard(
   Effect.gen(function* () {
     const bus = yield* Bus.Service
     const db = (yield* Database.Service).db
+    const repl = yield* CodeModeRepl.Service
     // Sessions whose ownership came from the directory's previous resolution
     // follow its new identity. Location, transcript, instructions, and recency
     // are untouched: the session did not move, its directory got identified.
@@ -948,7 +962,7 @@ const layer = Layer.effectDiscard(
     )
     yield* Effect.forEach(
       SessionEvent.DurableDefinitions,
-      (definition) => bus.project(definition, (event) => projectSession(db, event)),
+      (definition) => bus.project(definition, (event) => projectSession(db, repl, event)),
       { discard: true },
     )
     yield* bus.subscribe([SessionEvent.Step.Ended, SessionEvent.Step.Failed, SessionEvent.UsageRecorded]).pipe(
@@ -965,7 +979,11 @@ const layer = Layer.effectDiscard(
   }),
 )
 
-function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): Effect.Effect<void> {
+function projectSession(
+  db: DatabaseService,
+  repl: CodeModeRepl.Interface,
+  event: SessionEvent.DurableEvent,
+): Effect.Effect<void> {
   switch (event.type) {
     case SessionEvent.Created.type:
       return Effect.gen(function* () {
@@ -1008,7 +1026,7 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
     case SessionEvent.Deleted.type:
       return Effect.gen(function* () {
         yield* SessionBlob.releaseSession(db, event.data.sessionID)
-        yield* CodeModeRepl.releaseSession(db, event.data.sessionID)
+        yield* repl.releaseSession(db, event.data.sessionID)
         yield* db.delete(SessionTable).where(eq(SessionTable.id, event.data.sessionID)).run().pipe(Effect.orDie)
       })
     case SessionEvent.AgentSelected.type:
@@ -1049,7 +1067,7 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
     case SessionEvent.UsageRecorded.type:
       return applyUsage(db, event.data.sessionID, event.data)
     case SessionEvent.Forked.type:
-      return projectFork(db, event)
+      return projectFork(db, repl, event)
     case SessionEvent.InboxDelivered.type:
       return Effect.gen(function* () {
         const input = yield* SessionInbox.projectDelivered(db, {
@@ -1142,10 +1160,10 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
         yield* InstructionState.advanceEpoch(db, event.data.sessionID, event.durable.seq)
       })
     case SessionEvent.RevertEvent.Staged.type:
-      CodeModeRepl.forget(event.data.sessionID)
+      repl.forget(event.data.sessionID)
       return setSession(db, event.data.sessionID, { revert: event.data.revert, time_updated: event.created })
     case SessionEvent.RevertEvent.Cleared.type:
-      CodeModeRepl.forget(event.data.sessionID)
+      repl.forget(event.data.sessionID)
       return setSession(db, event.data.sessionID, { revert: null, time_updated: event.created })
     case SessionEvent.RevertEvent.Committed.type:
       return Effect.gen(function* () {
@@ -1184,7 +1202,7 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
         })
         yield* InstructionState.rewind(db, event.data.sessionID, boundary.seq)
         yield* SessionBlob.releaseFrom(db, event.data.sessionID, boundary.seq)
-        yield* CodeModeRepl.releaseFrom(db, event.data.sessionID, boundary.seq)
+        yield* repl.releaseFrom(db, event.data.sessionID, boundary.seq)
       })
     case SessionEvent.MessageContentUpdated.type:
     case SessionEvent.Synthetic.type:
@@ -1214,4 +1232,8 @@ function projectSession(db: DatabaseService, event: SessionEvent.DurableEvent): 
   }
 }
 
-export const node = makeGlobalNode({ name: "session-projector", layer, deps: [Bus.node, Database.node] })
+export const node = makeGlobalNode({
+  name: "session-projector",
+  layer,
+  deps: [Bus.node, Database.node, CodeModeRepl.node],
+})
