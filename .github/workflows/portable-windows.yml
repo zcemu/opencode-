@@ -27,7 +27,7 @@ jobs:
 
     steps:
       # ================================================
-      # 1. Checkout official upstream source
+      # 1. Checkout official OpenCode source
       # ================================================
       - name: Checkout official OpenCode source
         uses: actions/checkout@v4
@@ -38,7 +38,7 @@ jobs:
           fetch-depth: 1
 
       # ================================================
-      # 2. Setup Bun
+      # 2. Setup Bun and install dependencies
       # ================================================
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -48,7 +48,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+
           bun install --frozen-lockfile
+
           if ($LASTEXITCODE -ne 0) {
             throw "Dependency installation failed."
           }
@@ -239,7 +241,7 @@ jobs:
             [System.Text.UTF8Encoding]::new($false)
           )
 
-          Write-Host "Updater configuration disabled for portable build."
+          Write-Host "Updater configuration disabled."
 
       # ================================================
       # 5. Build desktop application
@@ -251,11 +253,13 @@ jobs:
           $ErrorActionPreference = "Stop"
 
           bun run build
+
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop build failed."
           }
 
           bun run pack
+
           if ($LASTEXITCODE -ne 0) {
             throw "Desktop packaging failed."
           }
@@ -287,7 +291,7 @@ jobs:
 
           New-Item -ItemType Directory -Path $stage -Force | Out-Null
 
-          # Copy everything except DATA and BIN.
+          # Copy application files, excluding DATA and BIN.
           Get-ChildItem -LiteralPath $appDir -Force |
             Where-Object { $_.Name -notin @("DATA", "BIN") } |
             ForEach-Object {
@@ -357,7 +361,7 @@ jobs:
           Write-Host ("ZIP size: {0:N2} MB" -f $size)
 
       # ================================================
-      # 7. Record exact official source commit
+      # 7. Record official source commit
       # ================================================
       - name: Prepare release notes
         working-directory: opencode-source
@@ -399,13 +403,74 @@ jobs:
           Write-Host "Official source commit: $sha"
 
       # ================================================
-      # 8. Publish official release to YOUR repository
+      # 8. Delete old Release and Tag
+      # ================================================
+      - name: Delete previous portable release and tag
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Continue"
+
+          $repo = $env:GITHUB_REPOSITORY
+          $releaseTag = "portable-latest"
+
+          Write-Host "Checking existing Release..."
+
+          $releaseOutput = gh api "repos/$repo/releases/tags/$releaseTag" 2>&1 | Out-String
+          $releaseExit = $LASTEXITCODE
+
+          if ($releaseExit -eq 0) {
+            $release = $releaseOutput | ConvertFrom-Json
+            $releaseId = $release.id
+
+            Write-Host "Deleting previous Release ID: $releaseId"
+
+            gh api --method DELETE "repos/$repo/releases/$releaseId"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not delete previous GitHub Release."
+            }
+          }
+          elseif ($releaseOutput -match "Not Found|404") {
+            Write-Host "No previous Release found."
+          }
+          else {
+            throw "Could not check previous Release: $releaseOutput"
+          }
+
+          Write-Host "Checking existing Tag..."
+
+          $tagOutput = gh api "repos/$repo/git/ref/tags/$releaseTag" 2>&1 | Out-String
+          $tagExit = $LASTEXITCODE
+
+          if ($tagExit -eq 0) {
+            Write-Host "Deleting previous Tag..."
+
+            gh api --method DELETE "repos/$repo/git/refs/tags/$releaseTag"
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Could not delete previous Tag."
+            }
+          }
+          elseif ($tagOutput -match "Not Found|404") {
+            Write-Host "No previous Tag found."
+          }
+          else {
+            throw "Could not check previous Tag: $tagOutput"
+          }
+
+          Write-Host "Previous Release and Tag cleanup completed."
+
+      # ================================================
+      # 9. Create new official Release
       # ================================================
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: portable-${{ github.run_number }}
-          name: OpenCode Desktop Portable #${{ github.run_number }}
+          tag_name: portable-latest
+          target_commitish: ${{ github.sha }}
+          name: OpenCode Desktop Portable Windows x64
           body_path: release-notes.md
           files: opencode-source/dist/OpenCode-Portable-Windows-x64.zip
           fail_on_unmatched_files: true
@@ -416,7 +481,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       # ================================================
-      # 9. Build summary
+      # 10. Build summary
       # ================================================
       - name: Build summary
         if: success()
@@ -429,12 +494,13 @@ jobs:
           ## OpenCode Portable build completed
 
           - Source repository: anomalyco/opencode
-          - Source branch: `${{ inputs.source_ref }}`
-          - Source commit: `$env:SOURCE_SHA`
-          - Source short commit: `$env:SOURCE_SHORT_SHA`
+          - Source branch: ${{ inputs.source_ref }}
+          - Source commit: $env:SOURCE_SHA
+          - Source short commit: $env:SOURCE_SHORT_SHA
           - Platform: Windows x64
           - Release tag: portable-latest
           - Release type: Official release
           - ZIP: OpenCode-Portable-Windows-x64.zip
           - ZIP size: $([math]::Round($size, 2)) MB
+          - Previous Release: deleted and recreated
           "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append
