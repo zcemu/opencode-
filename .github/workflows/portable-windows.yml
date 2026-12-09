@@ -404,12 +404,10 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: portable-latest
-          target_commitish: ${{ github.sha }}
-          name: OpenCode Desktop Portable Windows x64
+          tag_name: portable-${{ github.run_number }}
+          name: OpenCode Desktop Portable #${{ github.run_number }}
           body_path: release-notes.md
           files: opencode-source/dist/OpenCode-Portable-Windows-x64.zip
-          overwrite_files: true
           fail_on_unmatched_files: true
           draft: false
           prerelease: false
