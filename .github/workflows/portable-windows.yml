@@ -388,6 +388,9 @@ jobs:
           - DATA: configuration, sessions, cache and application data.
           - BIN: reserved for user tools.
 
+          ⚠️ 仅供个人自用，不保留历史版本。
+          ⚠️ For personal use only.No previous versions are retained.
+          
           Installation:
           1. Download and extract the ZIP.
           2. Run the application EXE.
