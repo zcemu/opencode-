@@ -158,7 +158,7 @@ jobs:
                   std::env::set_var("HOME", &home_dir);
               }
 
-'@
+          '@
 
           $replacement = '$1' + $portableCode + '$2opencode_desktop::run_native();'
           $updated = [regex]::Replace($content, $pattern, $replacement, 1)
