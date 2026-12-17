@@ -1,4 +1,3 @@
-
 name: OpenCode Rune Portable Windows x64
 
 on:
@@ -30,7 +29,7 @@ jobs:
       - name: Checkout portable repository
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 1
 
       - name: Checkout upstream OpenCode Dev
         uses: actions/checkout@v4
@@ -38,7 +37,7 @@ jobs:
           repository: anomalyco/opencode
           ref: dev
           path: opencode-source
-          fetch-depth: 0
+          fetch-depth: 1
 
       # --------------------------------------------------
       # 2. Build environment
@@ -131,45 +130,67 @@ jobs:
 
           $portableCode = @'
               // Portable profile: store user data beside the executable.
-              let portable_root = match std::env::current_exe()
+              let exe_dir = match std::env::current_exe()
                   .ok()
-                  .and_then(|path| path.parent().map(|parent| parent.join("opcode")))
+                  .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
               {
                   Some(path) => path,
                   None => return 1,
               };
 
+              let portable_root = exe_dir.join("opencode");
               let config_dir = portable_root.join("config");
+              let opencode_config_dir = config_dir.join("opencode");
               let data_dir = portable_root.join("data");
               let state_dir = portable_root.join("state");
               let cache_dir = portable_root.join("cache");
               let home_dir = portable_root.join("home");
-              let rune_dir = portable_root.join("rune");
+              let appdata_dir = portable_root.join("appdata");
+              let localappdata_dir = portable_root.join("localappdata");
+              let bin_dir = exe_dir.join("BIN");
 
               for directory in [
                   &portable_root,
                   &config_dir,
+                  &opencode_config_dir,
                   &data_dir,
                   &state_dir,
                   &cache_dir,
                   &home_dir,
-                  &rune_dir,
+                  &appdata_dir,
+                  &localappdata_dir,
+                  &bin_dir,
               ] {
                   if std::fs::create_dir_all(directory).is_err() {
                       return 1;
                   }
               }
 
+              let new_path = match std::env::var_os("PATH") {
+                  Some(existing) => {
+                      let mut paths = vec![bin_dir.clone()];
+                      paths.extend(std::env::split_paths(&existing));
+                      std::env::join_paths(paths).ok()
+                  }
+                  None => Some(bin_dir.into_os_string()),
+              };
+
               unsafe {
-                  std::env::set_var("RUNE_DIRS_ROOT", &rune_dir);
+                  std::env::set_var("APPDATA", &appdata_dir);
+                  std::env::set_var("LOCALAPPDATA", &localappdata_dir);
                   std::env::set_var("XDG_CONFIG_HOME", &config_dir);
                   std::env::set_var("XDG_DATA_HOME", &data_dir);
                   std::env::set_var("XDG_STATE_HOME", &state_dir);
                   std::env::set_var("XDG_CACHE_HOME", &cache_dir);
+                  std::env::set_var("OPENCODE_CONFIG_DIR", &opencode_config_dir);
+                  std::env::set_var("USERPROFILE", &home_dir);
                   std::env::set_var("HOME", &home_dir);
+                  if let Some(path_val) = new_path {
+                      std::env::set_var("PATH", path_val);
+                  }
               }
 
-'@
+          '@
 
           $replacement = '$1' + $portableCode + '$2opencode_desktop::run_native();'
 
@@ -188,7 +209,8 @@ jobs:
 
           $verify = Get-Content -LiteralPath $lib -Raw
 
-          if ([regex]::Matches($verify, 'RUNE_DIRS_ROOT').Count -ne 1) {
+          if ([regex]::Matches($verify, 'LOCALAPPDATA').Count -ne 1 -or
+              [regex]::Matches($verify, 'OPENCODE_CONFIG_DIR').Count -ne 1) {
             throw 'Portable runtime path verification failed.'
           }
 
@@ -211,8 +233,8 @@ jobs:
 
           $content = Get-Content -LiteralPath $file -Raw
 
-          if ($content -match '(?m)^[ \t]*pub\(super\) enum RunOutcome\s*\{') {
-            Write-Host 'RunOutcome already has the required visibility.'
+          if ($content -match '(?m)^[ \t]*pub(?:\([^)]+\))?\s+enum RunOutcome\s*\{') {
+            Write-Host 'RunOutcome already has sufficient visibility.'
           }
           elseif ($content -match '(?m)^[ \t]*enum RunOutcome\s*\{') {
             $pattern = '(?m)^([ \t]*)enum RunOutcome(\s*\{)'
@@ -236,7 +258,7 @@ jobs:
 
           $verify = Get-Content -LiteralPath $file -Raw
 
-          if ($verify -notmatch '(?m)^[ \t]*pub\(super\) enum RunOutcome\s*\{') {
+          if ($verify -notmatch '(?m)^[ \t]*pub(?:\([^)]+\))?\s+enum RunOutcome\s*\{') {
             throw 'RunOutcome verification failed.'
           }
 
@@ -270,7 +292,7 @@ jobs:
               -Out $out `
               -Profile release `
               -Arch x64 `
-              -Cargo 'cargo -vv -j 2' `
+              -Cargo 'cargo -j 2' `
               -NoPgo `
               -StageOnly
 
@@ -304,10 +326,13 @@ jobs:
             throw 'Official i18n directory missing.'
           }
 
+          Write-Host 'Staged files:'
+          Get-ChildItem -LiteralPath $stage | Select-Object Name, Length | Format-Table -AutoSize
+
           Write-Host 'Official Rune package verified.'
 
       # --------------------------------------------------
-      # 7. Assemble portable directory
+      # 7. Assemble portable package
       # --------------------------------------------------
       - name: Assemble portable package
         shell: pwsh
@@ -316,21 +341,33 @@ jobs:
 
           $out = Join-Path $env:GITHUB_WORKSPACE 'portable-output'
           $stage = Join-Path $out 'stage'
+          $portableRoot = Join-Path $stage 'opencode'
+          $binRoot = Join-Path $stage 'BIN'
 
-          New-Item -ItemType Directory -Force `
-            -Path (Join-Path $stage 'opcode') | Out-Null
+          $portableSubdirs = @(
+            $portableRoot,
+            (Join-Path $portableRoot 'appdata'),
+            (Join-Path $portableRoot 'localappdata'),
+            (Join-Path $portableRoot 'config/opencode'),
+            (Join-Path $portableRoot 'data/opencode'),
+            (Join-Path $portableRoot 'state'),
+            (Join-Path $portableRoot 'cache'),
+            (Join-Path $portableRoot 'home'),
+            $binRoot
+          )
 
-          New-Item -ItemType Directory -Force `
-            -Path (Join-Path $stage 'BIN') | Out-Null
+          foreach ($dir in $portableSubdirs) {
+            New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          }
 
           Set-Content `
-            -LiteralPath (Join-Path $stage 'opcode/.keep') `
+            -LiteralPath (Join-Path $portableRoot '.keep') `
             -Value 'Portable OpenCode data directory.' `
             -Encoding utf8
 
           Set-Content `
-            -LiteralPath (Join-Path $stage 'BIN/.keep') `
-            -Value 'Custom tools directory.' `
+            -LiteralPath (Join-Path $binRoot '.keep') `
+            -Value 'Custom tools directory (prepended to PATH).' `
             -Encoding utf8
 
           $versionText = @"
@@ -355,22 +392,27 @@ jobs:
             opencode-desktop.exe
             opencode-desktop.dll
             i18n/
-            opcode/
+            opencode/
             BIN/
 
           Portable data:
-            opcode/
+            opencode/
 
-          Custom tools:
+          Custom tools (automatically prepended to PATH):
             BIN/
 
+          Official migration from legacy portable version (before first launch):
+            1. Copy old opencode.db & auth.json -> opencode/data/opencode/
+            2. Copy old opencode.json(c), skills/, agents/, plugins/ -> opencode/config/opencode/
+            3. Copy old Electron desktop files (opencode.global.dat, drafts.sqlite, etc.)
+               -> opencode/appdata/ai.opencode.desktop/
+            4. Launch opencode-desktop.exe; Rune will generate opencode/appdata/rune-opencode/
+               and upgrade opencode.db automatically.
+
           Important:
-          - Keep opcode and BIN when updating.
-          - Legacy conversation/database migration is not included.
-          - Existing C drive data is not deleted or modified.
-          - Verify actual data storage after first launch.
-          - Environment redirection is configured, but all internal Rune
-            storage paths have not been independently runtime-verified.
+          - Keep opencode/ and BIN/ when updating.
+          - Do NOT use the in-app auto-updater (it would overwrite the patched DLL).
+          - Verify C:\Users\<user>\AppData\Roaming\rune-opencode is not created after first launch.
 
           Unofficial portable build.
           Free for personal use only.
@@ -387,10 +429,13 @@ jobs:
             Remove-Item -LiteralPath $zip -Force
           }
 
-          Compress-Archive `
-            -Path (Join-Path $stage '*') `
-            -DestinationPath $zip `
-            -CompressionLevel Optimal
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stage,
+            $zip,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
 
           if (!(Test-Path -LiteralPath $zip)) {
             throw 'Portable ZIP was not created.'
@@ -434,18 +479,18 @@ jobs:
             throw 'Release ZIP does not exist.'
           }
 
-          # The previous release is only replaced after
-          # the new build and ZIP have passed verification.
-
+          $prevPref = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
           gh release delete $tag --yes --cleanup-tag 2>$null
+          $deleteExit = $LASTEXITCODE
+          git push origin ":refs/tags/$tag" 2>$null
+          $pushDeleteExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevPref
 
-          if ($LASTEXITCODE -ne 0) {
+          if ($deleteExit -ne 0) {
             Write-Host 'No previous release found.'
           }
-
-          git push origin ":refs/tags/$tag" 2>$null
-
-          if ($LASTEXITCODE -ne 0) {
+          if ($pushDeleteExit -ne 0) {
             Write-Host 'No previous remote tag found.'
           }
 
@@ -470,10 +515,9 @@ jobs:
           Upstream version: $env:UPSTREAM_VERSION
           Upstream commit: $env:UPSTREAM_COMMIT
 
-          Portable data directory: opcode/
-          Custom tools directory: BIN/
+          Portable data directory: opencode/
+          Custom tools directory: BIN/ (prepended to PATH)
 
-          Legacy conversation/database migration is not included.
           Existing C: drive data is not deleted or modified.
           "@
 
