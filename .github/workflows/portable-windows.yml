@@ -499,7 +499,7 @@ jobs:
 
           git tag -f $tag $env:GITHUB_SHA
 
-          git push origin "refs/tags/$tag:refs/tags/$tag" --force
+          git push origin "refs/tags/${tag}:refs/tags/${tag}" --force
 
           if ($LASTEXITCODE -ne 0) {
             throw 'Failed to push portable-latest tag.'
