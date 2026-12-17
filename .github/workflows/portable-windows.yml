@@ -1,0 +1,424 @@
+
+name: OpenCode Rune Portable Windows x64
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: portable-windows
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout workflow repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout upstream OpenCode Dev
+        uses: actions/checkout@v4
+        with:
+          repository: anomalyco/opencode
+          ref: dev
+          path: opencode-source
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: actions-rust-lang/setup-rust-toolchain@v1
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            opencode-source/packages/desktop
+
+      - name: Prepare portable build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $source = Join-Path $env:GITHUB_WORKSPACE 'opencode-source'
+          $desktop = Join-Path $source 'packages/desktop'
+
+          if (!(Test-Path "$desktop/Cargo.toml")) {
+            throw "OpenCode desktop workspace not found."
+          }
+
+          $env:CARGO_TERM_COLOR = 'always'
+          $env:CARGO_NET_RETRY = '5'
+          $env:CARGO_HTTP_TIMEOUT = '600'
+          $env:RUST_BACKTRACE = '1'
+
+          # Read the actual upstream package version.
+          Push-Location $desktop
+          try {
+            $metadataText = cargo metadata --no-deps --format-version 1
+            if ($LASTEXITCODE -ne 0) {
+              throw "cargo metadata failed."
+            }
+
+            $metadata = $metadataText | ConvertFrom-Json
+            $package = $metadata.packages |
+              Where-Object { $_.name -eq 'opencode-desktop' } |
+              Select-Object -First 1
+
+            if (!$package) {
+              throw "Cannot locate opencode-desktop package version."
+            }
+
+            $version = $package.version
+          }
+          finally {
+            Pop-Location
+          }
+
+          $commit = (git -C $source rev-parse HEAD).Trim()
+          $shortCommit = $commit.Substring(0, 12)
+
+          "UPSTREAM_VERSION=$version" >> $env:GITHUB_ENV
+          "UPSTREAM_COMMIT=$commit" >> $env:GITHUB_ENV
+          "UPSTREAM_SHORT_COMMIT=$shortCommit" >> $env:GITHUB_ENV
+
+          "Upstream version: $version"
+          "Upstream commit: $commit"
+
+      - name: Apply portable runtime paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $source = Join-Path $env:GITHUB_WORKSPACE 'opencode-source'
+          $lib = Join-Path $source 'packages/desktop/apps/desktop-library/src/lib.rs'
+
+          if (!(Test-Path -LiteralPath $lib)) {
+            throw "desktop-library lib.rs not found."
+          }
+
+          $content = Get-Content -LiteralPath $lib -Raw
+
+          # Patch only the exact exported entry point.
+          # No full-file replacement and no upstream source commit.
+          $pattern = '(?m)(^[ \t]*pub extern "C" fn opencode_desktop_run\(\) -> i32 \{\r?\n)([ \t]*)opencode_desktop::run_native\(\);'
+
+          $matches = [regex]::Matches($content, $pattern)
+
+          if ($matches.Count -ne 1) {
+            throw "Expected exactly one opencode_desktop_run entry point; found $($matches.Count)."
+          }
+
+          $portableCode = @'
+              // Portable profile: keep user data beside the executable.
+              let portable_root = match std::env::current_exe()
+                  .ok()
+                  .and_then(|path| path.parent().map(|parent| parent.join("opcode")))
+              {
+                  Some(path) => path,
+                  None => return 1,
+              };
+
+              let config_dir = portable_root.join("config");
+              let data_dir = portable_root.join("data");
+              let state_dir = portable_root.join("state");
+              let cache_dir = portable_root.join("cache");
+              let home_dir = portable_root.join("home");
+              let rune_dir = portable_root.join("rune");
+
+              for directory in [
+                  &portable_root,
+                  &config_dir,
+                  &data_dir,
+                  &state_dir,
+                  &cache_dir,
+                  &home_dir,
+                  &rune_dir,
+              ] {
+                  if std::fs::create_dir_all(directory).is_err() {
+                      return 1;
+                  }
+              }
+
+              // Environment is inherited by child processes, including the bundled CLI.
+              // Rust 2024 requires set_var to be called inside an unsafe block.
+              unsafe {
+                  std::env::set_var("RUNE_DIRS_ROOT", &rune_dir);
+                  std::env::set_var("XDG_CONFIG_HOME", &config_dir);
+                  std::env::set_var("XDG_DATA_HOME", &data_dir);
+                  std::env::set_var("XDG_STATE_HOME", &state_dir);
+                  std::env::set_var("XDG_CACHE_HOME", &cache_dir);
+                  std::env::set_var("HOME", &home_dir);
+              }
+
+'@
+
+          $replacement = '$1' + $portableCode + '$2opencode_desktop::run_native();'
+          $updated = [regex]::Replace($content, $pattern, $replacement, 1)
+
+          if ($updated -eq $content) {
+            throw "Portable entry point patch made no changes."
+          }
+
+          Set-Content -LiteralPath $lib -Value $updated -Encoding utf8NoBOM
+
+          # Verify the patch exists exactly once.
+          $verify = Get-Content -LiteralPath $lib -Raw
+          if ([regex]::Matches($verify, 'RUNE_DIRS_ROOT').Count -ne 1) {
+            throw "Portable runtime path verification failed."
+          }
+
+          Write-Host "Portable runtime path patch applied."
+
+      - name: Fix Rust private interface warning
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $file = Join-Path $env:GITHUB_WORKSPACE `
+            'opencode-source/packages/desktop/features/timeline-extras/src/agent_rows/mod.rs'
+
+          if (!(Test-Path -LiteralPath $file)) {
+            throw "timeline-extras agent_rows source not found."
+          }
+
+          $content = Get-Content -LiteralPath $file -Raw
+
+          if ($content -match '(?m)^[ \t]*pub\(super\) enum RunOutcome\s*\{') {
+            Write-Host "RunOutcome visibility is already correct."
+          }
+          elseif ($content -match '(?m)^[ \t]*enum RunOutcome\s*\{') {
+            $pattern = '(?m)^([ \t]*)enum RunOutcome(\s*\{)'
+            $updated = [regex]::Replace(
+              $content,
+              $pattern,
+              '$1pub(super) enum RunOutcome$2',
+              1
+            )
+
+            if ($updated -eq $content) {
+              throw "RunOutcome patch failed."
+            }
+
+            Set-Content -LiteralPath $file -Value $updated -Encoding utf8NoBOM
+            Write-Host "RunOutcome visibility fixed."
+          }
+          else {
+            throw "RunOutcome declaration changed upstream; refusing an unsafe patch."
+          }
+
+          $verify = Get-Content -LiteralPath $file -Raw
+          if ($verify -notmatch '(?m)^[ \t]*pub\(super\) enum RunOutcome\s*\{') {
+            throw "RunOutcome verification failed."
+          }
+
+      - name: Build official Rune desktop package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
+          $out = Join-Path $env:GITHUB_WORKSPACE 'portable-output'
+
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+
+          $env:OPENCODE_RUNE_VERSION = $env:UPSTREAM_VERSION
+          $env:OPENCODE_RUNE_BUILD_CHANNEL = 'dev'
+          $env:OPENCODE_RUNE_BUNDLE_CLI = '1'
+
+          Push-Location $desktop
+          try {
+            & pwsh apps/installer/scripts/package.ps1 `
+              -Out $out `
+              -Profile release `
+              -Arch x64 `
+              -Cargo 'cargo -vv' `
+              -NoPgo `
+              -StageOnly
+
+            if ($LASTEXITCODE -ne 0) {
+              throw "Official Rune packaging script failed."
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+          $stage = Join-Path $out 'stage'
+
+          $required = @(
+            'opencode-desktop.exe',
+            'opencode-desktop.dll',
+            'notification-icon.png',
+            'LICENSE',
+            'THIRD_PARTY_NOTICES.md'
+          )
+
+          foreach ($name in $required) {
+            $path = Join-Path $stage $name
+            if (!(Test-Path -LiteralPath $path)) {
+              throw "Required official package file missing: $name"
+            }
+          }
+
+          if (!(Test-Path (Join-Path $stage 'i18n'))) {
+            throw "Official i18n directory missing."
+          }
+
+          Write-Host "Official Rune stage verification passed."
+
+      - name: Assemble portable ZIP
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $out = Join-Path $env:GITHUB_WORKSPACE 'portable-output'
+          $stage = Join-Path $out 'stage'
+
+          # These are the portable user directories.
+          # Existing user data is never overwritten by an update workflow.
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'opcode') | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage 'BIN') | Out-Null
+
+          Set-Content -LiteralPath (Join-Path $stage 'opcode/.keep') `
+            -Value 'Portable OpenCode data is stored here.' -Encoding utf8
+
+          Set-Content -LiteralPath (Join-Path $stage 'BIN/.keep') `
+            -Value 'Place custom tools here.' -Encoding utf8
+
+          $versionText = @"
+          Product: OpenCode Dev (Rune)
+          Upstream version: $env:UPSTREAM_VERSION
+          Upstream commit: $env:UPSTREAM_COMMIT
+          Build channel: dev
+          Target: Windows x64
+          "@
+
+          Set-Content -LiteralPath (Join-Path $stage 'UPSTREAM_VERSION.txt') `
+            -Value $versionText -Encoding utf8
+
+          $readme = @"
+          OpenCode Dev (Rune) - Portable Windows x64
+
+          Run opencode-desktop.exe directly.
+
+          Folder layout:
+            opencode-desktop.exe
+            opencode-desktop.dll
+            i18n/
+            opcode/       Portable user data
+            BIN/          Custom tools
+          
+          IMPORTANT:
+          - Keep opcode/ and BIN/ when updating the program.
+          - This build does not import legacy conversations or databases.
+          - Your previous C: drive OpenCode data is not modified or deleted.
+          - Do not delete the old data until you have independently verified
+            that the new installation contains everything you need.
+          - The portable runtime redirects RUNE_DIRS_ROOT and XDG environment
+            variables to the opcode directory. Not every internal Rune storage
+            path has been independently runtime-verified.
+
+          Unofficial portable build. Free for personal use only.
+          "@
+
+          Set-Content -LiteralPath (Join-Path $stage 'README-PORTABLE.txt') `
+            -Value $readme -Encoding utf8
+
+          $zip = Join-Path $out 'OpenCode-Portable-Windows-x64.zip'
+
+          if (Test-Path -LiteralPath $zip) {
+            Remove-Item -LiteralPath $zip -Force
+          }
+
+          Compress-Archive `
+            -Path (Join-Path $stage '*') `
+            -DestinationPath $zip `
+            -CompressionLevel Optimal
+
+          if (!(Test-Path -LiteralPath $zip)) {
+            throw "Portable ZIP was not created."
+          }
+
+          if ((Get-Item -LiteralPath $zip).Length -lt 1MB) {
+            throw "Portable ZIP is unexpectedly small."
+          }
+
+          Get-FileHash -LiteralPath $zip -Algorithm SHA256 |
+            Format-List
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: OpenCode-Portable-Windows-x64
+          path: portable-output/OpenCode-Portable-Windows-x64.zip
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Replace rolling portable-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $tag = 'portable-latest'
+          $zip = Join-Path $env:GITHUB_WORKSPACE `
+            'portable-output/OpenCode-Portable-Windows-x64.zip'
+
+          if (!(Test-Path -LiteralPath $zip)) {
+            throw "Release ZIP does not exist."
+          }
+
+          # Only remove the previous release after the new build and ZIP succeeded.
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No previous release to remove."
+          }
+
+          # Remove a remaining remote tag if one exists.
+          git push origin ":refs/tags/$tag" 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "No previous remote tag to remove."
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git tag -f $tag $env:GITHUB_SHA
+          git push origin "refs/tags/$tag:refs/tags/$tag" --force
+
+          $title = "OpenCode Dev (Rune) $env:UPSTREAM_VERSION - Windows x64"
+
+          $notes = @"
+          ⚠️ 非官方便携版，仅供个人自用，免费提供，不保留历史版本。
+
+          ⚠️ Unofficial portable build. Free for personal use only; no previous versions are retained.
+
+          Upstream version: $env:UPSTREAM_VERSION
+          Upstream commit: $env:UPSTREAM_COMMIT
+
+          Portable data directory: opcode/
+          Custom tools directory: BIN/
+
+          Legacy conversation/database migration is not included.
+          Existing data on C: is not deleted or modified.
+          "@
+
+          gh release create $tag $zip `
+            --title $title `
+            --notes $notes `
+            --verify-tag
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Creating portable-latest release failed."
+          }
+
+          Write-Host "portable-latest release published successfully."
