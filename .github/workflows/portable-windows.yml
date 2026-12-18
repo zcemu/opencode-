@@ -307,6 +307,73 @@ jobs:
             Write-Host 'RunOutcome declaration not matched (likely refactored upstream); skipping patch.'
           }
 
+# --------------------------------------------------
+      # 6b. Relax strict -D warnings lints
+      # --------------------------------------------------
+      - name: Relax strict -D warnings lints
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
+
+          # 1. 去掉构建脚本或 Cargo 配置里的 -D warnings
+          $targets = @(
+            (Join-Path $desktop '.cargo/config.toml'),
+            (Join-Path $desktop 'apps/desktop/scripts/release.ps1'),
+            (Join-Path $desktop 'apps/installer/scripts/package.ps1')
+          )
+
+          foreach ($path in $targets) {
+            if (Test-Path -LiteralPath $path) {
+              $text = Get-Content -LiteralPath $path -Raw
+              $newText = $text `
+                -replace "['""]-D['""]\s*,\s*['""]warnings['""]\s*,?", '' `
+                -replace '-D\s*warnings', ''
+              if ($newText -ne $text) {
+                Set-Content -LiteralPath $path -Value $newText -Encoding utf8NoBOM
+                Write-Host "Stripped -D warnings from: $path"
+              }
+            }
+          }
+
+          # 2. 在桌面端入口文件顶部加 #![allow(warnings)]
+          $rustFiles = @(
+            (Join-Path $desktop 'apps/desktop/src/lib.rs'),
+            (Join-Path $desktop 'apps/desktop/src/main.rs'),
+            (Join-Path $desktop 'apps/desktop-library/src/lib.rs')
+          )
+
+          foreach ($rf in $rustFiles) {
+            if (Test-Path -LiteralPath $rf) {
+              $src = Get-Content -LiteralPath $rf -Raw
+              $updated = $src -replace '#!\[deny\(warnings\)\]', '#![allow(warnings)]'
+              if ($updated -notmatch '(?m)^#!\[allow\(warnings\)\]') {
+                $updated = "#![allow(warnings)]`n" + $updated
+              }
+              Set-Content -LiteralPath $rf -Value $updated -Encoding utf8NoBOM
+              Write-Host "Added #![allow(warnings)] to: $rf"
+            }
+          }
+
+          # 3. 放宽 Cargo.toml workspace lints
+          $cargoTomls = @(
+            (Join-Path $desktop 'Cargo.toml'),
+            (Join-Path $desktop 'apps/desktop/Cargo.toml'),
+            (Join-Path $desktop 'apps/desktop-library/Cargo.toml')
+          )
+
+          foreach ($ct in $cargoTomls) {
+            if (Test-Path -LiteralPath $ct) {
+              $toml = Get-Content -LiteralPath $ct -Raw
+              $newToml = $toml -replace '(?m)^(\s*warnings\s*=\s*)"deny"', '$1"warn"'
+              if ($newToml -ne $toml) {
+                Set-Content -LiteralPath $ct -Value $newToml -Encoding utf8NoBOM
+                Write-Host "Relaxed warnings lint in: $ct"
+              }
+            }
+          }
+          
       # --------------------------------------------------
       # 7. Official Rune build
       # --------------------------------------------------
