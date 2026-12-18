@@ -25,6 +25,7 @@ jobs:
     timeout-minutes: 180
 
     env:
+      # "2" 最稳不会爆内存；如果想提速可改 "4"
       CARGO_BUILD_JOBS: "2"
       CARGO_NET_RETRY: "5"
       CARGO_HTTP_TIMEOUT: "600"
@@ -53,19 +54,17 @@ jobs:
             throw 'Failed to query latest official release from anomalyco/opencode.'
           }
 
-          $cleanLatest = $latestTag.TrimStart('v')
+          $cleanLatest = $latestTag.TrimStart('v', 'V')
 
           if ($mode -eq 'latest-release') {
             $checkoutRef = $latestTag
             $officialVersion = $cleanLatest
             $releaseTag = $latestTag
-            $channelMode = 'release'
           }
           else {
             $checkoutRef = 'dev'
             $officialVersion = $cleanLatest
             $releaseTag = "$latestTag-dev"
-            $channelMode = 'dev'
           }
 
           "mode=$mode" >> $env:GITHUB_OUTPUT
@@ -73,7 +72,6 @@ jobs:
           "base_version=$officialVersion" >> $env:GITHUB_OUTPUT
           "latest_tag=$latestTag" >> $env:GITHUB_OUTPUT
           "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
-          "channel_mode=$channelMode" >> $env:GITHUB_OUTPUT
 
           Write-Host "Build mode: $mode"
           Write-Host "Checkout ref: $checkoutRef"
@@ -307,8 +305,8 @@ jobs:
             Write-Host 'RunOutcome declaration not matched (likely refactored upstream); skipping patch.'
           }
 
-# --------------------------------------------------
-      # 6b. Relax strict -D warnings lints
+      # --------------------------------------------------
+      # 7. Relax -D warnings on upstream release build
       # --------------------------------------------------
       - name: Relax strict -D warnings lints
         shell: pwsh
@@ -317,7 +315,6 @@ jobs:
 
           $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
 
-          # 1. 去掉构建脚本或 Cargo 配置里的 -D warnings
           $targets = @(
             (Join-Path $desktop '.cargo/config.toml'),
             (Join-Path $desktop 'apps/desktop/scripts/release.ps1'),
@@ -337,7 +334,6 @@ jobs:
             }
           }
 
-          # 2. 在桌面端入口文件顶部加 #![allow(warnings)]
           $rustFiles = @(
             (Join-Path $desktop 'apps/desktop/src/lib.rs'),
             (Join-Path $desktop 'apps/desktop/src/main.rs'),
@@ -356,7 +352,6 @@ jobs:
             }
           }
 
-          # 3. 放宽 Cargo.toml workspace lints
           $cargoTomls = @(
             (Join-Path $desktop 'Cargo.toml'),
             (Join-Path $desktop 'apps/desktop/Cargo.toml'),
@@ -373,9 +368,9 @@ jobs:
               }
             }
           }
-          
+
       # --------------------------------------------------
-      # 7. Official Rune build
+      # 8. Official Rune build
       # --------------------------------------------------
       - name: Build official Rune desktop
         shell: pwsh
@@ -411,7 +406,7 @@ jobs:
 
           Write-Host "Official version: $env:UPSTREAM_VERSION"
           Write-Host "Build channel: $channel"
-          Write-Host 'Cargo build jobs: 2'
+          Write-Host "Cargo build jobs: $env:CARGO_BUILD_JOBS"
           Write-Host 'Build profile: release'
           Write-Host 'PGO: disabled'
 
@@ -462,7 +457,7 @@ jobs:
           Write-Host 'Official Rune package verified.'
 
       # --------------------------------------------------
-      # 8. Assemble portable package
+      # 9. Assemble portable package
       # --------------------------------------------------
       - name: Assemble portable package
         shell: pwsh
@@ -471,34 +466,6 @@ jobs:
 
           $out = Join-Path $env:GITHUB_WORKSPACE 'portable-output'
           $stage = Join-Path $out 'stage'
-          $portableRoot = Join-Path $stage 'PROFILE'
-          $binRoot = Join-Path $stage 'BIN'
-
-          $portableSubdirs = @(
-            $portableRoot,
-            (Join-Path $portableRoot 'appdata'),
-            (Join-Path $portableRoot 'localappdata'),
-            (Join-Path $portableRoot 'config/opencode'),
-            (Join-Path $portableRoot 'data/opencode'),
-            (Join-Path $portableRoot 'state'),
-            (Join-Path $portableRoot 'cache'),
-            (Join-Path $portableRoot 'home'),
-            $binRoot
-          )
-
-          foreach ($dir in $portableSubdirs) {
-            New-Item -ItemType Directory -Force -Path $dir | Out-Null
-          }
-
-          Set-Content `
-            -LiteralPath (Join-Path $portableRoot '.keep') `
-            -Value 'Portable OpenCode data directory.' `
-            -Encoding utf8
-
-          Set-Content `
-            -LiteralPath (Join-Path $binRoot '.keep') `
-            -Value 'Custom tools directory (prepended to PATH).' `
-            -Encoding utf8
 
           $versionText = @"
           Product: OpenCode (Rune)
@@ -519,22 +486,13 @@ jobs:
 
           Run opencode-desktop.exe directly.
 
-          Directory layout:
-            opencode-desktop.exe
-            opencode-desktop.dll
-            i18n/
-            PROFILE/
-            BIN/
-
-          Portable data:
-            PROFILE/
-
-          Custom tools (automatically prepended to PATH):
-            BIN/
+          Data & tools directories (auto-created on first launch, NOT bundled in ZIP):
+            PROFILE/   Portable data, config, database and cache
+            BIN/       Custom tools directory (automatically prepended to PATH)
 
           Important when updating:
-          - Keep your existing PROFILE/ and BIN/ folders.
-          - Replace program files (exe, dll, i18n/, etc.) with the new release.
+          - Because PROFILE/ and BIN/ are not inside this ZIP, you can safely
+            extract and overwrite program files directly into your existing folder.
           - Do NOT use the in-app auto-updater (it would overwrite the patched DLL).
 
           Unofficial portable build.
@@ -578,7 +536,7 @@ jobs:
             Format-List
 
       # --------------------------------------------------
-      # 9. Upload artifact
+      # 10. Upload artifact
       # --------------------------------------------------
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
@@ -589,7 +547,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 10. Replace release with official version tag
+      # 11. Replace release with official version tag
       # --------------------------------------------------
       - name: Publish official version release
         shell: pwsh
@@ -608,7 +566,6 @@ jobs:
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
 
-          # Remove previous portable releases/tags (keep only latest)
           $existingJson = gh release list --limit 20 --json tagName 2>$null
           if ($LASTEXITCODE -eq 0 -and ![string]::IsNullOrWhiteSpace($existingJson)) {
             $existing = $existingJson | ConvertFrom-Json
@@ -643,8 +600,7 @@ jobs:
           Official version: $env:UPSTREAM_VERSION ($env:RELEASE_TAG)
           Upstream commit: $env:UPSTREAM_COMMIT
 
-          Portable data directory: PROFILE/
-          Custom tools directory: BIN/ (prepended to PATH)
+          PROFILE/ and BIN/ are created automatically on first launch (not bundled in the ZIP, so extracting over an existing folder will not overwrite your data).
           "@
 
           gh release create $tag $zip `
