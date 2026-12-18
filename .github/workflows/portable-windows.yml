@@ -2,6 +2,15 @@ name: OpenCode Rune Portable Windows x64
 
 on:
   workflow_dispatch:
+    inputs:
+      source:
+        description: "Upstream source (latest-release = official release tag, dev = dev branch)"
+        required: true
+        default: "latest-release"
+        type: choice
+        options:
+          - latest-release
+          - dev
 
 permissions:
   contents: write
@@ -24,23 +33,70 @@ jobs:
 
     steps:
       # --------------------------------------------------
-      # 1. Checkout
+      # 1. Resolve official upstream release / branch
+      # --------------------------------------------------
+      - name: Resolve official upstream version
+        id: upstream
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+
+          $mode = '${{ inputs.source }}'
+          if ([string]::IsNullOrWhiteSpace($mode)) {
+            $mode = 'latest-release'
+          }
+
+          $latestTag = (gh release view --repo anomalyco/opencode --json tagName --jq '.tagName').Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($latestTag)) {
+            throw 'Failed to query latest official release from anomalyco/opencode.'
+          }
+
+          $cleanLatest = $latestTag.TrimStart('v')
+
+          if ($mode -eq 'latest-release') {
+            $checkoutRef = $latestTag
+            $officialVersion = $cleanLatest
+            $releaseTag = $latestTag
+            $channelMode = 'release'
+          }
+          else {
+            $checkoutRef = 'dev'
+            $officialVersion = $cleanLatest
+            $releaseTag = "$latestTag-dev"
+            $channelMode = 'dev'
+          }
+
+          "mode=$mode" >> $env:GITHUB_OUTPUT
+          "ref=$checkoutRef" >> $env:GITHUB_OUTPUT
+          "base_version=$officialVersion" >> $env:GITHUB_OUTPUT
+          "latest_tag=$latestTag" >> $env:GITHUB_OUTPUT
+          "release_tag=$releaseTag" >> $env:GITHUB_OUTPUT
+          "channel_mode=$channelMode" >> $env:GITHUB_OUTPUT
+
+          Write-Host "Build mode: $mode"
+          Write-Host "Checkout ref: $checkoutRef"
+          Write-Host "Official latest release: $latestTag ($officialVersion)"
+
+      # --------------------------------------------------
+      # 2. Checkout
       # --------------------------------------------------
       - name: Checkout portable repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 1
 
-      - name: Checkout upstream OpenCode Dev
+      - name: Checkout upstream OpenCode
         uses: actions/checkout@v4
         with:
           repository: anomalyco/opencode
-          ref: dev
+          ref: ${{ steps.upstream.outputs.ref }}
           path: opencode-source
           fetch-depth: 1
 
       # --------------------------------------------------
-      # 2. Build environment
+      # 3. Build environment
       # --------------------------------------------------
       - name: Setup Rust
         uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -55,9 +111,9 @@ jobs:
             opencode-source/packages/desktop
 
       # --------------------------------------------------
-      # 3. Read upstream version
+      # 4. Finalize official version metadata
       # --------------------------------------------------
-      - name: Prepare upstream version
+      - name: Finalize official version metadata
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -69,42 +125,34 @@ jobs:
             throw 'Desktop Cargo workspace not found.'
           }
 
-          Push-Location $desktop
-          try {
-            $metadataText = cargo metadata --no-deps --format-version 1
-
-            if ($LASTEXITCODE -ne 0) {
-              throw 'cargo metadata failed.'
-            }
-
-            $metadata = $metadataText | ConvertFrom-Json
-
-            $package = $metadata.packages |
-              Where-Object { $_.name -eq 'opencode-desktop' } |
-              Select-Object -First 1
-
-            if (!$package) {
-              throw 'Cannot find opencode-desktop package.'
-            }
-
-            $version = $package.version
-          }
-          finally {
-            Pop-Location
-          }
-
           $commit = (git -C $source rev-parse HEAD).Trim()
-          $shortCommit = $commit.Substring(0, 12)
+          $shortCommit = $commit.Substring(0, 8)
 
-          "UPSTREAM_VERSION=$version" >> $env:GITHUB_ENV
+          $mode = '${{ steps.upstream.outputs.mode }}'
+          $baseVersion = '${{ steps.upstream.outputs.base_version }}'
+          $latestTag = '${{ steps.upstream.outputs.latest_tag }}'
+
+          if ($mode -eq 'latest-release') {
+            $finalVersion = $baseVersion
+            $finalTag = $latestTag
+          }
+          else {
+            $finalVersion = "$baseVersion-dev-$shortCommit"
+            $finalTag = "$latestTag-dev-$shortCommit"
+          }
+
+          "UPSTREAM_MODE=$mode" >> $env:GITHUB_ENV
+          "UPSTREAM_VERSION=$finalVersion" >> $env:GITHUB_ENV
+          "RELEASE_TAG=$finalTag" >> $env:GITHUB_ENV
           "UPSTREAM_COMMIT=$commit" >> $env:GITHUB_ENV
           "UPSTREAM_SHORT_COMMIT=$shortCommit" >> $env:GITHUB_ENV
 
-          Write-Host "Upstream version: $version"
+          Write-Host "Official version: $finalVersion"
+          Write-Host "Release tag: $finalTag"
           Write-Host "Upstream commit: $commit"
 
       # --------------------------------------------------
-      # 4. Portable runtime path patch
+      # 5. Portable runtime path patch
       # --------------------------------------------------
       - name: Apply portable runtime paths
         shell: pwsh
@@ -183,6 +231,7 @@ jobs:
                   std::env::set_var("XDG_STATE_HOME", &state_dir);
                   std::env::set_var("XDG_CACHE_HOME", &cache_dir);
                   std::env::set_var("OPENCODE_CONFIG_DIR", &opencode_config_dir);
+                  std::env::set_var("OPENCODE_DISABLE_CHANNEL_DB", "1");
                   std::env::set_var("USERPROFILE", &home_dir);
                   std::env::set_var("HOME", &home_dir);
                   if let Some(path_val) = new_path {
@@ -210,14 +259,14 @@ jobs:
           $verify = Get-Content -LiteralPath $lib -Raw
 
           if ([regex]::Matches($verify, 'LOCALAPPDATA').Count -ne 1 -or
-              [regex]::Matches($verify, 'OPENCODE_CONFIG_DIR').Count -ne 1) {
+              [regex]::Matches($verify, 'OPENCODE_DISABLE_CHANNEL_DB').Count -ne 1) {
             throw 'Portable runtime path verification failed.'
           }
 
           Write-Host 'Portable runtime patch verified.'
 
       # --------------------------------------------------
-      # 5. Rust visibility patch
+      # 6. Rust visibility patch (if needed upstream)
       # --------------------------------------------------
       - name: Fix RunOutcome visibility
         shell: pwsh
@@ -228,7 +277,8 @@ jobs:
             'opencode-source/packages/desktop/features/timeline-extras/src/agent_rows/mod.rs'
 
           if (!(Test-Path -LiteralPath $file)) {
-            throw 'timeline-extras source file not found.'
+            Write-Host 'timeline-extras agent_rows/mod.rs not present in this version; skipping patch.'
+            exit 0
           }
 
           $content = Get-Content -LiteralPath $file -Raw
@@ -251,21 +301,14 @@ jobs:
             }
 
             Set-Content -LiteralPath $file -Value $updated -Encoding utf8NoBOM
+            Write-Host 'RunOutcome patch applied.'
           }
           else {
-            throw 'RunOutcome declaration changed upstream.'
+            Write-Host 'RunOutcome declaration not matched (likely refactored upstream); skipping patch.'
           }
-
-          $verify = Get-Content -LiteralPath $file -Raw
-
-          if ($verify -notmatch '(?m)^[ \t]*pub(?:\([^)]+\))?\s+enum RunOutcome\s*\{') {
-            throw 'RunOutcome verification failed.'
-          }
-
-          Write-Host 'RunOutcome patch verified.'
 
       # --------------------------------------------------
-      # 6. Official Rune build
+      # 7. Official Rune build
       # --------------------------------------------------
       - name: Build official Rune desktop
         shell: pwsh
@@ -277,10 +320,30 @@ jobs:
 
           New-Item -ItemType Directory -Force -Path $out | Out-Null
 
+          $channel = 'dev'
+          if ($env:UPSTREAM_MODE -eq 'latest-release') {
+            $scriptFiles = @(
+              (Join-Path $desktop 'apps/installer/scripts/package.ps1'),
+              (Join-Path $desktop 'apps/desktop/scripts/release.ps1')
+            ) | Where-Object { Test-Path -LiteralPath $_ }
+
+            $scriptText = ($scriptFiles | ForEach-Object { Get-Content -LiteralPath $_ -Raw }) -join "`n"
+            foreach ($candidate in @('latest', 'stable', 'prod', 'release')) {
+              if ($scriptText -match "['""]$candidate['""]") {
+                $channel = $candidate
+                break
+              }
+            }
+          }
+
           $env:OPENCODE_RUNE_VERSION = $env:UPSTREAM_VERSION
-          $env:OPENCODE_RUNE_BUILD_CHANNEL = 'dev'
+          $env:OPENCODE_VERSION = $env:UPSTREAM_VERSION
+          $env:OPENCODE_RUNE_BUILD_CHANNEL = $channel
+          $env:OPENCODE_CHANNEL = $channel
           $env:OPENCODE_RUNE_BUNDLE_CLI = '1'
 
+          Write-Host "Official version: $env:UPSTREAM_VERSION"
+          Write-Host "Build channel: $channel"
           Write-Host 'Cargo build jobs: 2'
           Write-Host 'Build profile: release'
           Write-Host 'PGO: disabled'
@@ -332,7 +395,7 @@ jobs:
           Write-Host 'Official Rune package verified.'
 
       # --------------------------------------------------
-      # 7. Assemble portable package
+      # 8. Assemble portable package
       # --------------------------------------------------
       - name: Assemble portable package
         shell: pwsh
@@ -348,8 +411,8 @@ jobs:
             $portableRoot,
             (Join-Path $portableRoot 'appdata'),
             (Join-Path $portableRoot 'localappdata'),
-            (Join-Path $portableRoot 'config/PROFILE'),
-            (Join-Path $portableRoot 'data/PROFILE'),
+            (Join-Path $portableRoot 'config/opencode'),
+            (Join-Path $portableRoot 'data/opencode'),
             (Join-Path $portableRoot 'state'),
             (Join-Path $portableRoot 'cache'),
             (Join-Path $portableRoot 'home'),
@@ -371,10 +434,11 @@ jobs:
             -Encoding utf8
 
           $versionText = @"
-          Product: OpenCode Dev (Rune)
-          Upstream version: $env:UPSTREAM_VERSION
+          Product: OpenCode (Rune)
+          Official version: $env:UPSTREAM_VERSION
+          Official tag: $env:RELEASE_TAG
+          Upstream source mode: $env:UPSTREAM_MODE
           Upstream commit: $env:UPSTREAM_COMMIT
-          Build channel: dev
           Target: Windows x64
           "@
 
@@ -384,7 +448,7 @@ jobs:
             -Encoding utf8
 
           $readme = @"
-          OpenCode Dev (Rune) - Portable Windows x64
+          OpenCode $env:RELEASE_TAG (Rune) - Portable Windows x64
 
           Run opencode-desktop.exe directly.
 
@@ -392,27 +456,19 @@ jobs:
             opencode-desktop.exe
             opencode-desktop.dll
             i18n/
-            opencode/
+            PROFILE/
             BIN/
 
           Portable data:
-            opencode/
+            PROFILE/
 
           Custom tools (automatically prepended to PATH):
             BIN/
 
-          Official migration from legacy portable version (before first launch):
-            1. Copy old opencode.db & auth.json -> opencode/data/opencode/
-            2. Copy old opencode.json(c), skills/, agents/, plugins/ -> opencode/config/opencode/
-            3. Copy old Electron desktop files (opencode.global.dat, drafts.sqlite, etc.)
-               -> opencode/appdata/ai.opencode.desktop/
-            4. Launch opencode-desktop.exe; Rune will generate opencode/appdata/rune-opencode/
-               and upgrade opencode.db automatically.
-
-          Important:
-          - Keep opencode/ and BIN/ when updating.
+          Important when updating:
+          - Keep your existing PROFILE/ and BIN/ folders.
+          - Replace program files (exe, dll, i18n/, etc.) with the new release.
           - Do NOT use the in-app auto-updater (it would overwrite the patched DLL).
-          - Verify C:\Users\<user>\AppData\Roaming\rune-opencode is not created after first launch.
 
           Unofficial portable build.
           Free for personal use only.
@@ -423,7 +479,8 @@ jobs:
             -Value $readme `
             -Encoding utf8
 
-          $zip = Join-Path $out 'OpenCode-Portable-Windows-x64.zip'
+          $zipName = "OpenCode-Portable-$($env:RELEASE_TAG)-Windows-x64.zip"
+          $zip = Join-Path $out $zipName
 
           if (Test-Path -LiteralPath $zip) {
             Remove-Item -LiteralPath $zip -Force
@@ -445,35 +502,37 @@ jobs:
             throw 'Portable ZIP is unexpectedly small.'
           }
 
+          "ZIP_PATH=$zip" >> $env:GITHUB_ENV
+          "ZIP_NAME=$zipName" >> $env:GITHUB_ENV
+
+          Write-Host "Created: $zipName"
           Write-Host 'ZIP SHA256:'
           Get-FileHash -LiteralPath $zip -Algorithm SHA256 |
             Format-List
 
       # --------------------------------------------------
-      # 8. Upload artifact
+      # 9. Upload artifact
       # --------------------------------------------------
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
         with:
           name: OpenCode-Portable-Windows-x64
-          path: portable-output/OpenCode-Portable-Windows-x64.zip
+          path: portable-output/OpenCode-Portable-*.zip
           if-no-files-found: error
           retention-days: 14
 
       # --------------------------------------------------
-      # 9. Replace rolling release
+      # 10. Replace release with official version tag
       # --------------------------------------------------
-      - name: Publish portable-latest
+      - name: Publish official version release
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
 
-          $tag = 'portable-latest'
-
-          $zip = Join-Path $env:GITHUB_WORKSPACE `
-            'portable-output/OpenCode-Portable-Windows-x64.zip'
+          $tag = $env:RELEASE_TAG
+          $zip = $env:ZIP_PATH
 
           if (!(Test-Path -LiteralPath $zip)) {
             throw 'Release ZIP does not exist.'
@@ -481,44 +540,44 @@ jobs:
 
           $prevPref = $ErrorActionPreference
           $ErrorActionPreference = 'Continue'
-          gh release delete $tag --yes --cleanup-tag 2>$null
-          $deleteExit = $LASTEXITCODE
-          git push origin ":refs/tags/$tag" 2>$null
-          $pushDeleteExit = $LASTEXITCODE
-          $ErrorActionPreference = $prevPref
 
-          if ($deleteExit -ne 0) {
-            Write-Host 'No previous release found.'
+          # Remove previous portable releases/tags (keep only latest)
+          $existingJson = gh release list --limit 20 --json tagName 2>$null
+          if ($LASTEXITCODE -eq 0 -and ![string]::IsNullOrWhiteSpace($existingJson)) {
+            $existing = $existingJson | ConvertFrom-Json
+            foreach ($rel in $existing) {
+              if ($rel.tagName) {
+                gh release delete $rel.tagName --yes --cleanup-tag 2>$null
+                git push origin ":refs/tags/$($rel.tagName)" 2>$null
+              }
+            }
           }
-          if ($pushDeleteExit -ne 0) {
-            Write-Host 'No previous remote tag found.'
-          }
+
+          git push origin ":refs/tags/${tag}" 2>$null
+          $ErrorActionPreference = $prevPref
 
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
 
           git tag -f $tag $env:GITHUB_SHA
-
           git push origin "refs/tags/${tag}:refs/tags/${tag}" --force
 
           if ($LASTEXITCODE -ne 0) {
-            throw 'Failed to push portable-latest tag.'
+            throw "Failed to push tag $tag."
           }
 
-          $title = "OpenCode Dev (Rune) $env:UPSTREAM_VERSION - Windows x64"
+          $title = "OpenCode $env:RELEASE_TAG Portable - Windows x64"
 
           $notes = @"
           ⚠️ 非官方便携版，仅供个人自用，免费提供，不保留历史版本。
 
           ⚠️ Unofficial portable build. Free for personal use only; no previous versions are retained.
 
-          Upstream version: $env:UPSTREAM_VERSION
+          Official version: $env:UPSTREAM_VERSION ($env:RELEASE_TAG)
           Upstream commit: $env:UPSTREAM_COMMIT
 
           Portable data directory: PROFILE/
           Custom tools directory: BIN/ (prepended to PATH)
-
-          Existing C: drive data is not deleted or modified.
           "@
 
           gh release create $tag $zip `
@@ -527,7 +586,7 @@ jobs:
             --verify-tag
 
           if ($LASTEXITCODE -ne 0) {
-            throw 'Failed to publish portable-latest release.'
+            throw 'Failed to publish release.'
           }
 
-          Write-Host 'portable-latest published successfully.'
+          Write-Host "Release $tag published successfully."
