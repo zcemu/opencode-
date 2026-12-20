@@ -263,119 +263,92 @@ jobs:
 
           Write-Host 'Portable runtime patch verified.'
 
+# --------------------------------------------------
+      # 6. Build global RUSTC_WRAPPER to cap all lints at warn
       # --------------------------------------------------
-      # 6. Globally cap lints at warn (workflow-level fix)
-      # --------------------------------------------------
-      - name: Globally cap Rust lints at warn
+      - name: Build global cap-lints RUSTC_WRAPPER
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
           $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
-          $configPath = Join-Path $desktop '.cargo/config.toml'
 
-          # 1. Collect config.toml and PowerShell build scripts
+          # 诊断输出：方便确认上游脚本/配置里哪里动了 RUSTFLAGS / RUSTC_WRAPPER
           $scanFiles = @()
           foreach ($explicit in @(
             (Join-Path $env:GITHUB_WORKSPACE 'opencode-source/.cargo/config.toml'),
-            $configPath
+            (Join-Path $desktop '.cargo/config.toml')
           )) {
             if (Test-Path -LiteralPath $explicit) {
               $scanFiles += Get-Item -LiteralPath $explicit -Force
             }
           }
-          $scanFiles += Get-ChildItem -LiteralPath $desktop -Recurse -File -Force -Filter 'config.toml' -ErrorAction SilentlyContinue
           $scanFiles += Get-ChildItem -LiteralPath (Join-Path $desktop 'apps') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue
-          $scanFiles = $scanFiles | Sort-Object -Property FullName -Unique
-
-          Write-Host 'Scanning for strict warning settings...'
-          foreach ($f in $scanFiles) {
-            Select-String -LiteralPath $f.FullName -Pattern '-D\s*warnings|"-D"\s*,\s*"warnings"|''-D''\s*,\s*''warnings''|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS' |
+          foreach ($f in ($scanFiles | Sort-Object -Property FullName -Unique)) {
+            Select-String -LiteralPath $f.FullName -Pattern '-D\s*warnings|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS|RUSTC_WRAPPER' |
               ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
           }
 
-          # 2. Replace -D warnings globally in config.toml and *.ps1 scripts
-          foreach ($f in $scanFiles) {
-            $text = Get-Content -LiteralPath $f.FullName -Raw
-            $newText = $text `
-              -replace "['""]-D['""]\s*,\s*['""]warnings['""]", '"--cap-lints=warn"' `
-              -replace '-D\s*warnings', '--cap-lints=warn'
-            if ($newText -ne $text) {
-              Set-Content -LiteralPath $f.FullName -Value $newText -Encoding utf8NoBOM
-              Write-Host "Updated flags in: $($f.FullName)"
-            }
-          }
+          $wrapperSrc = Join-Path $env:RUNNER_TEMP 'cap-lints-wrapper.rs'
+          $wrapperExe = Join-Path $env:RUNNER_TEMP 'cap-lints-wrapper.exe'
 
-          # 3. Globally relax strict lints in all Cargo.toml under packages/desktop
-          Get-ChildItem -LiteralPath $desktop -Recurse -File -Filter 'Cargo.toml' | ForEach-Object {
-            $toml = Get-Content -LiteralPath $_.FullName -Raw
-            $newToml = $toml `
-              -replace '(?m)^(\s*warnings\s*=\s*)"deny"', '$1"warn"' `
-              -replace '(?m)^(\s*warnings\s*=\s*\{[^}]*\blevel\s*=\s*)"deny"', '$1"warn"' `
-              -replace '(?m)^(\s*private_interfaces\s*=\s*)"deny"', '$1"warn"'
-            if ($newToml -ne $toml) {
-              Set-Content -LiteralPath $_.FullName -Value $newToml -Encoding utf8NoBOM
-              Write-Host "Relaxed lints in: $($_.FullName)"
-            }
-          }
+          $rs = @'
+          use std::env;
+          use std::process::{exit, Command};
 
-          # 4. Ensure --cap-lints=warn applies to every crate via .cargo/config.toml
-          #    (uses [target.'cfg(all())'] when target sections exist so linker flags merge cleanly)
-          $cargoDir = Split-Path -Parent $configPath
-          if (!(Test-Path -LiteralPath $cargoDir)) {
-            New-Item -ItemType Directory -Force -Path $cargoDir | Out-Null
-          }
+          fn main() {
+              let mut args = env::args_os().skip(1);
+              let Some(rustc) = args.next() else {
+                  exit(1);
+              };
+              let rest: Vec<_> = args.collect();
 
-          if (!(Test-Path -LiteralPath $configPath)) {
-            $cfg = "[build]`nrustflags = [""--cap-lints=warn""]`n"
-            Set-Content -LiteralPath $configPath -Value $cfg -Encoding utf8NoBOM
-            Write-Host 'Created .cargo/config.toml with --cap-lints=warn.'
-          }
-          else {
-            $cfg = Get-Content -LiteralPath $configPath -Raw
-            if ($cfg -match '--cap-lints(?:=|\s+)(?:warn|allow)') {
-              Write-Host '.cargo/config.toml already caps lints.'
-            }
-            elseif ($cfg -match '(?m)^\[target\.') {
-              if ($cfg -match '(?m)^\[target\.[''"]cfg\(all\(\)\)[''"]\]') {
-                $updatedCfg = [regex]::Replace(
-                  $cfg,
-                  '(?ms)(\[target\.[''"]cfg\(all\(\)\)[''"]\](?:(?!^\[).)*?rustflags\s*=\s*\[)',
-                  '$1"--cap-lints=warn", ',
-                  1
-                )
-                if ($updatedCfg -eq $cfg) {
-                  $updatedCfg = [regex]::Replace(
-                    $cfg,
-                    '(?m)^(\[target\.[''"]cfg\(all\(\)\)[''"]\]\r?\n)',
-                    '$1rustflags = ["--cap-lints=warn"]' + "`n",
-                    1
+              let is_probe = rest.iter().any(|a| {
+                  let s = a.to_string_lossy();
+                  s == "-vV" || s == "-V" || s == "--version" || s.starts_with("--print")
+              });
+
+              let has_safe_cap = rest.windows(2).any(|w| {
+                  w[0].to_string_lossy() == "--cap-lints"
+                      && matches!(w[1].to_string_lossy().as_ref(), "allow" | "warn")
+              }) || rest.iter().any(|a| {
+                  matches!(
+                      a.to_string_lossy().as_ref(),
+                      "--cap-lints=allow" | "--cap-lints=warn"
                   )
-                }
+              });
+
+              let mut cmd = Command::new(rustc);
+              cmd.args(&rest);
+              if !is_probe && !has_safe_cap {
+                  cmd.arg("--cap-lints=warn");
               }
-              else {
-                $updatedCfg = $cfg.TrimEnd() + "`n`n[target.'cfg(all())']`nrustflags = [""--cap-lints=warn""]`n"
+
+              match cmd.status() {
+                  Ok(status) => exit(status.code().unwrap_or(1)),
+                  Err(err) => {
+                      eprintln!("cap-lints-wrapper failed to run rustc: {err}");
+                      exit(1);
+                  }
               }
-              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
-              Write-Host 'Added --cap-lints=warn via [target.cfg(all())] in .cargo/config.toml.'
-            }
-            elseif ($cfg -match '(?m)^(\s*rustflags\s*=\s*\[)') {
-              $updatedCfg = [regex]::Replace(
-                $cfg,
-                '(?m)^(\s*rustflags\s*=\s*\[)',
-                '$1"--cap-lints=warn", ',
-                1
-              )
-              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
-              Write-Host 'Added --cap-lints=warn to existing [build] rustflags.'
-            }
-            else {
-              $updatedCfg = $cfg.TrimEnd() + "`n`n[build]`nrustflags = [""--cap-lints=warn""]`n"
-              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
-              Write-Host 'Appended [build] rustflags with --cap-lints=warn.'
-            }
+          }
+          '@
+
+          Set-Content -LiteralPath $wrapperSrc -Value $rs -Encoding utf8NoBOM
+
+          rustc --edition=2021 $wrapperSrc -o $wrapperExe
+          if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $wrapperExe)) {
+            throw 'Failed to compile cap-lints-wrapper.'
           }
 
+          & $wrapperExe rustc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw 'cap-lints-wrapper self-test failed.'
+          }
+
+          "CAP_LINTS_WRAPPER=$wrapperExe" >> $env:GITHUB_ENV
+          Write-Host "Built RUSTC_WRAPPER: $wrapperExe"
+          
       # --------------------------------------------------
       # 7. Official Rune build
       # --------------------------------------------------
@@ -416,7 +389,9 @@ jobs:
           Write-Host "Cargo build jobs: $env:CARGO_BUILD_JOBS"
           Write-Host 'Build profile: release'
           Write-Host 'PGO: disabled'
-
+          
+          $env:RUSTC_WRAPPER = $env:CAP_LINTS_WRAPPER
+          Write-Host "Using RUSTC_WRAPPER: $env:RUSTC_WRAPPER"
           Push-Location $desktop
 
           try {
