@@ -360,7 +360,12 @@ pub fn build(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
     method(ctx, obj, "OpenFileSource", |ctx, args| {
         let sid = arg_str(ctx, args, 0)?;
         let path = arg_str(ctx, args, 1)?;
-        let caller = vmx_of(ctx).map(|v| v.half.id.to_string());
+        let caller_vmx = vmx_of(ctx);
+        super::super::services::require_active_server(
+            caller_vmx.as_ref().and_then(|v| v.half.server.as_deref()),
+            "Workspace.OpenFileSource",
+        )?;
+        let caller = caller_vmx.map(|v| v.half.id.to_string());
         let scope = capture_tool_scope(ctx);
         with_app("Workspace.OpenFileSource", |app| {
             let (sid, _, path) = resolve_confined_session_path(app, "Workspace.OpenFileSource", &sid, &path, &scope)?;
@@ -716,8 +721,7 @@ pub(crate) fn view_impl(app: &App, pal: &crate::palette::Pal, sid: &str, path: &
     } else if ws_opt.is_none_or(|w| !w.docs.contains_key(path) && !w.images.contains_key(path) && !w.videos.contains_key(path) && !w.pdfs.contains_key(path)) {
         return col().key(format!("file-doc-{sid}-{path}")).w_full().grow(1.0).min_h(0.0).fill(pal.bg_base);
     }
-    let empty = crate::files::SessionFiles::default();
-    let ws = ws_opt.unwrap_or(&empty);
+    let ws = ws_opt.unwrap_or_else(|| files.empty_session());
     let server = app.comment_server_for_session(sid);
     let notes: std::rc::Rc<dyn crate::code_view::notes::LineNotes<App>> =
         crate::line_comments::host::Notes::new(server, sid, crate::line_comments::Surface::Files);

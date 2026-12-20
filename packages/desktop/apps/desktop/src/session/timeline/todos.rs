@@ -136,6 +136,7 @@ impl Feature<App> for TimelineExtrasFeature {
             .register_slot(&crate::permission::PERMISSION_SENT);
         builder.register_overlay(
             opencode_kernel::OverlayRegistration::<App>::new("overlay.todos")
+                .with_is_open(|s| matches!(*s.route, Route::Session { .. }) && TodosHost::todo_open(s))
                 .with_render(crate::overlays::layer::SURFACE_POPOVER, |s, cx| {
                     let p = &crate::palette::pal(s.dark(cx));
                     if let crate::Route::Session { id, .. } = &*s.route
@@ -179,9 +180,9 @@ impl Feature<App> for TimelineExtrasFeature {
             EscapeLayer::<App>::new(
                 "escape.permission",
                 crate::overlays::escape_band::PAGE_POPOVER,
-                |s| session_view::dock::permission::rendered_id(s).is_some(),
+                crate::escape::permission_waiting,
                 |s, ev, tx| {
-                    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt || ev.mods.shift {
+                    if !crate::keys::is_bare_escape(ev, tx) {
                         return;
                     }
                     if let Some(id) = session_view::dock::permission::rendered_id(s) {
