@@ -263,7 +263,7 @@ jobs:
 
           Write-Host 'Portable runtime patch verified.'
 
-# --------------------------------------------------
+      # --------------------------------------------------
       # 6. Build global RUSTC_WRAPPER to cap all lints at warn
       # --------------------------------------------------
       - name: Build global cap-lints RUSTC_WRAPPER
@@ -273,7 +273,6 @@ jobs:
 
           $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
 
-          # 诊断输出：方便确认上游脚本/配置里哪里动了 RUSTFLAGS / RUSTC_WRAPPER
           $scanFiles = @()
           foreach ($explicit in @(
             (Join-Path $env:GITHUB_WORKSPACE 'opencode-source/.cargo/config.toml'),
@@ -348,7 +347,7 @@ jobs:
 
           "CAP_LINTS_WRAPPER=$wrapperExe" >> $env:GITHUB_ENV
           Write-Host "Built RUSTC_WRAPPER: $wrapperExe"
-          
+
       # --------------------------------------------------
       # 7. Official Rune build
       # --------------------------------------------------
@@ -383,15 +382,15 @@ jobs:
           $env:OPENCODE_RUNE_BUILD_CHANNEL = $channel
           $env:OPENCODE_CHANNEL = $channel
           $env:OPENCODE_RUNE_BUNDLE_CLI = '1'
+          $env:RUSTC_WRAPPER = $env:CAP_LINTS_WRAPPER
 
           Write-Host "Official version: $env:UPSTREAM_VERSION"
           Write-Host "Build channel: $channel"
           Write-Host "Cargo build jobs: $env:CARGO_BUILD_JOBS"
+          Write-Host "Using RUSTC_WRAPPER: $env:RUSTC_WRAPPER"
           Write-Host 'Build profile: release'
           Write-Host 'PGO: disabled'
-          
-          $env:RUSTC_WRAPPER = $env:CAP_LINTS_WRAPPER
-          Write-Host "Using RUSTC_WRAPPER: $env:RUSTC_WRAPPER"
+
           Push-Location $desktop
 
           try {
@@ -439,7 +438,7 @@ jobs:
           Write-Host 'Official Rune package verified.'
 
       # --------------------------------------------------
-      # 8. Assemble portable package
+      # 8. Assemble portable package (no PROFILE/ or BIN/ bundled)
       # --------------------------------------------------
       - name: Assemble portable package
         shell: pwsh
