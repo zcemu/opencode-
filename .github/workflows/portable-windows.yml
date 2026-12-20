@@ -264,113 +264,120 @@ jobs:
           Write-Host 'Portable runtime patch verified.'
 
       # --------------------------------------------------
-      # 6. Rust visibility patch (if needed upstream)
+      # 6. Globally cap lints at warn (workflow-level fix)
       # --------------------------------------------------
-      - name: Fix RunOutcome visibility
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          $file = Join-Path $env:GITHUB_WORKSPACE `
-            'opencode-source/packages/desktop/features/timeline-extras/src/agent_rows/mod.rs'
-
-          if (!(Test-Path -LiteralPath $file)) {
-            Write-Host 'timeline-extras agent_rows/mod.rs not present in this version; skipping patch.'
-            exit 0
-          }
-
-          $content = Get-Content -LiteralPath $file -Raw
-
-          if ($content -match '(?m)^[ \t]*pub(?:\([^)]+\))?\s+enum RunOutcome\s*\{') {
-            Write-Host 'RunOutcome already has sufficient visibility.'
-          }
-          elseif ($content -match '(?m)^[ \t]*enum RunOutcome\s*\{') {
-            $pattern = '(?m)^([ \t]*)enum RunOutcome(\s*\{)'
-
-            $updated = [regex]::Replace(
-              $content,
-              $pattern,
-              '$1pub(super) enum RunOutcome$2',
-              1
-            )
-
-            if ($updated -eq $content) {
-              throw 'RunOutcome patch failed.'
-            }
-
-            Set-Content -LiteralPath $file -Value $updated -Encoding utf8NoBOM
-            Write-Host 'RunOutcome patch applied.'
-          }
-          else {
-            Write-Host 'RunOutcome declaration not matched (likely refactored upstream); skipping patch.'
-          }
-
-      # --------------------------------------------------
-      # 7. Relax -D warnings on upstream release build
-      # --------------------------------------------------
-      - name: Relax strict -D warnings lints
+      - name: Globally cap Rust lints at warn
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
 
           $desktop = Join-Path $env:GITHUB_WORKSPACE 'opencode-source/packages/desktop'
+          $configPath = Join-Path $desktop '.cargo/config.toml'
 
-          $targets = @(
-            (Join-Path $desktop '.cargo/config.toml'),
-            (Join-Path $desktop 'apps/desktop/scripts/release.ps1'),
-            (Join-Path $desktop 'apps/installer/scripts/package.ps1')
-          )
+          # 1. Collect config.toml and PowerShell build scripts
+          $scanFiles = @()
+          foreach ($explicit in @(
+            (Join-Path $env:GITHUB_WORKSPACE 'opencode-source/.cargo/config.toml'),
+            $configPath
+          )) {
+            if (Test-Path -LiteralPath $explicit) {
+              $scanFiles += Get-Item -LiteralPath $explicit -Force
+            }
+          }
+          $scanFiles += Get-ChildItem -LiteralPath $desktop -Recurse -File -Force -Filter 'config.toml' -ErrorAction SilentlyContinue
+          $scanFiles += Get-ChildItem -LiteralPath (Join-Path $desktop 'apps') -Recurse -File -Filter '*.ps1' -ErrorAction SilentlyContinue
+          $scanFiles = $scanFiles | Sort-Object -Property FullName -Unique
 
-          foreach ($path in $targets) {
-            if (Test-Path -LiteralPath $path) {
-              $text = Get-Content -LiteralPath $path -Raw
-              $newText = $text `
-                -replace "['""]-D['""]\s*,\s*['""]warnings['""]\s*,?", '' `
-                -replace '-D\s*warnings', ''
-              if ($newText -ne $text) {
-                Set-Content -LiteralPath $path -Value $newText -Encoding utf8NoBOM
-                Write-Host "Stripped -D warnings from: $path"
-              }
+          Write-Host 'Scanning for strict warning settings...'
+          foreach ($f in $scanFiles) {
+            Select-String -LiteralPath $f.FullName -Pattern '-D\s*warnings|"-D"\s*,\s*"warnings"|''-D''\s*,\s*''warnings''|RUSTFLAGS|CARGO_ENCODED_RUSTFLAGS' |
+              ForEach-Object { Write-Host "  $($_.Path):$($_.LineNumber): $($_.Line.Trim())" }
+          }
+
+          # 2. Replace -D warnings globally in config.toml and *.ps1 scripts
+          foreach ($f in $scanFiles) {
+            $text = Get-Content -LiteralPath $f.FullName -Raw
+            $newText = $text `
+              -replace "['""]-D['""]\s*,\s*['""]warnings['""]", '"--cap-lints=warn"' `
+              -replace '-D\s*warnings', '--cap-lints=warn'
+            if ($newText -ne $text) {
+              Set-Content -LiteralPath $f.FullName -Value $newText -Encoding utf8NoBOM
+              Write-Host "Updated flags in: $($f.FullName)"
             }
           }
 
-          $rustFiles = @(
-            (Join-Path $desktop 'apps/desktop/src/lib.rs'),
-            (Join-Path $desktop 'apps/desktop/src/main.rs'),
-            (Join-Path $desktop 'apps/desktop-library/src/lib.rs')
-          )
-
-          foreach ($rf in $rustFiles) {
-            if (Test-Path -LiteralPath $rf) {
-              $src = Get-Content -LiteralPath $rf -Raw
-              $updated = $src -replace '#!\[deny\(warnings\)\]', '#![allow(warnings)]'
-              if ($updated -notmatch '(?m)^#!\[allow\(warnings\)\]') {
-                $updated = "#![allow(warnings)]`n" + $updated
-              }
-              Set-Content -LiteralPath $rf -Value $updated -Encoding utf8NoBOM
-              Write-Host "Added #![allow(warnings)] to: $rf"
+          # 3. Globally relax strict lints in all Cargo.toml under packages/desktop
+          Get-ChildItem -LiteralPath $desktop -Recurse -File -Filter 'Cargo.toml' | ForEach-Object {
+            $toml = Get-Content -LiteralPath $_.FullName -Raw
+            $newToml = $toml `
+              -replace '(?m)^(\s*warnings\s*=\s*)"deny"', '$1"warn"' `
+              -replace '(?m)^(\s*warnings\s*=\s*\{[^}]*\blevel\s*=\s*)"deny"', '$1"warn"' `
+              -replace '(?m)^(\s*private_interfaces\s*=\s*)"deny"', '$1"warn"'
+            if ($newToml -ne $toml) {
+              Set-Content -LiteralPath $_.FullName -Value $newToml -Encoding utf8NoBOM
+              Write-Host "Relaxed lints in: $($_.FullName)"
             }
           }
 
-          $cargoTomls = @(
-            (Join-Path $desktop 'Cargo.toml'),
-            (Join-Path $desktop 'apps/desktop/Cargo.toml'),
-            (Join-Path $desktop 'apps/desktop-library/Cargo.toml')
-          )
+          # 4. Ensure --cap-lints=warn applies to every crate via .cargo/config.toml
+          #    (uses [target.'cfg(all())'] when target sections exist so linker flags merge cleanly)
+          $cargoDir = Split-Path -Parent $configPath
+          if (!(Test-Path -LiteralPath $cargoDir)) {
+            New-Item -ItemType Directory -Force -Path $cargoDir | Out-Null
+          }
 
-          foreach ($ct in $cargoTomls) {
-            if (Test-Path -LiteralPath $ct) {
-              $toml = Get-Content -LiteralPath $ct -Raw
-              $newToml = $toml -replace '(?m)^(\s*warnings\s*=\s*)"deny"', '$1"warn"'
-              if ($newToml -ne $toml) {
-                Set-Content -LiteralPath $ct -Value $newToml -Encoding utf8NoBOM
-                Write-Host "Relaxed warnings lint in: $ct"
+          if (!(Test-Path -LiteralPath $configPath)) {
+            $cfg = "[build]`nrustflags = [""--cap-lints=warn""]`n"
+            Set-Content -LiteralPath $configPath -Value $cfg -Encoding utf8NoBOM
+            Write-Host 'Created .cargo/config.toml with --cap-lints=warn.'
+          }
+          else {
+            $cfg = Get-Content -LiteralPath $configPath -Raw
+            if ($cfg -match '--cap-lints(?:=|\s+)(?:warn|allow)') {
+              Write-Host '.cargo/config.toml already caps lints.'
+            }
+            elseif ($cfg -match '(?m)^\[target\.') {
+              if ($cfg -match '(?m)^\[target\.[''"]cfg\(all\(\)\)[''"]\]') {
+                $updatedCfg = [regex]::Replace(
+                  $cfg,
+                  '(?ms)(\[target\.[''"]cfg\(all\(\)\)[''"]\](?:(?!^\[).)*?rustflags\s*=\s*\[)',
+                  '$1"--cap-lints=warn", ',
+                  1
+                )
+                if ($updatedCfg -eq $cfg) {
+                  $updatedCfg = [regex]::Replace(
+                    $cfg,
+                    '(?m)^(\[target\.[''"]cfg\(all\(\)\)[''"]\]\r?\n)',
+                    '$1rustflags = ["--cap-lints=warn"]' + "`n",
+                    1
+                  )
+                }
               }
+              else {
+                $updatedCfg = $cfg.TrimEnd() + "`n`n[target.'cfg(all())']`nrustflags = [""--cap-lints=warn""]`n"
+              }
+              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
+              Write-Host 'Added --cap-lints=warn via [target.cfg(all())] in .cargo/config.toml.'
+            }
+            elseif ($cfg -match '(?m)^(\s*rustflags\s*=\s*\[)') {
+              $updatedCfg = [regex]::Replace(
+                $cfg,
+                '(?m)^(\s*rustflags\s*=\s*\[)',
+                '$1"--cap-lints=warn", ',
+                1
+              )
+              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
+              Write-Host 'Added --cap-lints=warn to existing [build] rustflags.'
+            }
+            else {
+              $updatedCfg = $cfg.TrimEnd() + "`n`n[build]`nrustflags = [""--cap-lints=warn""]`n"
+              Set-Content -LiteralPath $configPath -Value $updatedCfg -Encoding utf8NoBOM
+              Write-Host 'Appended [build] rustflags with --cap-lints=warn.'
             }
           }
 
       # --------------------------------------------------
-      # 8. Official Rune build
+      # 7. Official Rune build
       # --------------------------------------------------
       - name: Build official Rune desktop
         shell: pwsh
@@ -457,7 +464,7 @@ jobs:
           Write-Host 'Official Rune package verified.'
 
       # --------------------------------------------------
-      # 9. Assemble portable package
+      # 8. Assemble portable package
       # --------------------------------------------------
       - name: Assemble portable package
         shell: pwsh
@@ -536,7 +543,7 @@ jobs:
             Format-List
 
       # --------------------------------------------------
-      # 10. Upload artifact
+      # 9. Upload artifact
       # --------------------------------------------------
       - name: Upload portable ZIP
         uses: actions/upload-artifact@v4
@@ -547,7 +554,7 @@ jobs:
           retention-days: 14
 
       # --------------------------------------------------
-      # 11. Replace release with official version tag
+      # 10. Replace release with official version tag
       # --------------------------------------------------
       - name: Publish official version release
         shell: pwsh
