@@ -8,13 +8,11 @@
 //! - `codemode_llm_tool`: `Model <label>` row
 //! - `repeated_read_tool`: repeated `Read <file> offset=… limit=… ×N` row
 
-// `session-view` has no `build.rs` check-cfg for `rune_wasm_split` (passed via `RUSTFLAGS` by
-// `scripts/web.ps1`); keep `Cargo.toml` untouched and scope the allow to this module.
-#![allow(unexpected_cfgs)]
+use std::rc::Rc;
 
 use opencode_kit::model::ToolStatus;
-use opencode_ui::virtual_key::with_prefixed_key;
-use rune::{El, TextStyle, col, el, row, text};
+use opencode_ui::virtual_key::{with_prefixed_key, with_u64_key};
+use rune::{ColorSpan, El, TextStyle, col, el, row, text};
 use serde_json::Value;
 
 use super::lists::read_args_summary;
@@ -32,10 +30,15 @@ const BADGE_FONT: TextStyle = TextStyle::new(11.0, 530.0)
     .lh(11.0)
     .features("\"tnum\", \"lnum\"");
 
+/// Localized `×N` repeat label when `count > 1`.
+pub(super) fn repeat_label(count: Option<u64>) -> Option<String> {
+    let n = count.filter(|&n| n > 1)?;
+    Some(opencode_i18n::t!("ui.timeline.codemode.repeatCount", count = n.to_string()))
+}
+
 /// The repeat badge and its 6 pt gap, when present.
 pub(super) fn repeat_width(count: Option<u64>) -> f32 {
-    count.filter(|&n| n > 1).map_or(0.0, |n| {
-        let label = opencode_i18n::t!("ui.timeline.codemode.repeatCount", count = n.to_string());
+    repeat_label(count).map_or(0.0, |label| {
         rune::text::measure(&label, &[], BADGE_FONT, None).0 + 2.0 * BADGE_PX + 6.0
     })
 }
@@ -43,8 +46,7 @@ pub(super) fn repeat_width(count: Option<u64>) -> f32 {
 /// Compact borderless whisper-tint `×N` count badge for consecutive identical calls collapsed
 /// from a Code Mode loop (`RepeatBadge`, `codemode-tools.tsx:12-22`).
 pub fn repeat_badge(p: &Pal, count: Option<u64>) -> Option<El> {
-    let n = count.filter(|&n| n > 1)?;
-    let label = opencode_i18n::t!("ui.timeline.codemode.repeatCount", count = n.to_string());
+    let label = repeat_label(count)?;
     let (dx, dy) = opencode_ui::keycap::badge_optical_offset(&label, BADGE_FONT);
     Some(
         micro_badge(
@@ -67,34 +69,29 @@ pub fn repeat_badge(p: &Pal, count: Option<u64>) -> Option<El> {
 /// `13/20` `UI` font (keeping `g/p/y` descenders clear across fractional scales, matching
 /// `opencode-pickers/src/view.rs`) with `p.text` ink and an `"MCP tool"` hover tooltip.
 pub fn namespace_chip(p: &Pal, name: &str) -> El {
-    micro_badge(
-        p,
-        format!("ns-{name}"),
-        whisper_tint(p),
-        p.border,
-        text(name.to_owned())
-            .font(UI.lh(crate::activity::BADGE_H))
-            .color(p.text),
-    )
-    .help(opencode_i18n::t!("rune.timeline.mcpTool"))
-    .help_above()
+    // `micro_badge` takes `impl Into<String>`; pass `""` and apply `El::key` inline.
+    let badge = micro_badge(p, "", whisper_tint(p), p.border, text(name).font(UI.lh(crate::activity::BADGE_H)).color(p.text));
+    with_prefixed_key("ns-", name, |k| badge.key(k))
+        .help(opencode_i18n::t!("rune.timeline.mcpTool"))
+        .help_above()
 }
 
 /// Expanded `Called` row chip: borderless whisper-tint monospace pill styling `namespace` in
 /// `p.muted`, `.` in `p.faint`, and `method` in `p.text`.
 fn called_chip(p: &Pal, name: &str) -> El {
-    let mut lbl = text(name.to_owned())
+    let mut lbl = text(name)
         .dir(rune::Direction::Ltr)
         .font(CHIP_FONT)
         .color(p.text);
     if let Some((ns, _)) = split_tool_namespace(name) {
-        let dot = ns.len();
-        lbl = lbl.spans(vec![
-            rune::Span::new(0, dot).color(p.muted),
-            rune::Span::new(dot, dot + 1).color(p.faint),
-        ]);
+        let dot = ns.len() as u32;
+        lbl = lbl.color_spans_shared(Rc::from([
+            ColorSpan::new(0, dot, p.muted),
+            ColorSpan::new(dot, dot + 1, p.faint),
+        ]));
     }
-    micro_badge(p, format!("ns-{name}"), whisper_tint(p), p.border, lbl)
+    let badge = micro_badge(p, "", whisper_tint(p), p.border, lbl);
+    with_prefixed_key("ns-", name, |k| badge.key(k))
 }
 
 /// Unflattened `Script` row (`ScriptTool`, `timeline-next/tools/script.tsx`), used for 0-call
@@ -276,8 +273,6 @@ fn mcp_trigger_button_face(p: &Pal, c: &Call, d: Display, expandable: bool, titl
     let ci = sum.input.custom();
     let arg_count = ci.map_or(0, |x| x.arg_count);
     let repeat = sum.repeat_count();
-    let id = format!("tool-{}", c.id);
-    let called = opencode_i18n::t!("ui.timeline.codemode.called");
     let mut words = row()
         .key("words")
         .gap(6.0)
@@ -289,56 +284,79 @@ fn mcp_trigger_button_face(p: &Pal, c: &Call, d: Display, expandable: bool, titl
     if split_tool_namespace(c.name).is_some() {
         words = words.child(called_chip(p, c.name));
     }
-    if let Some(ci) = ci.filter(|_| arg_count > 0 && !(expandable && d.open())) {
+    let show_inline = !(expandable && d.open());
+    let mut label = expandable.then(|| format!("{} {}", opencode_i18n::t!("ui.timeline.codemode.called"), c.name));
+    if let Some(ci) = ci.filter(|ci| arg_count > 0 && (show_inline || (expandable && !ci.mcp_args.is_empty()))) {
         // Build the entire `(k1: v1, k2: v2, ...)` preview as one styled text run so earlier
         // arguments stay intact and truncation/fade occurs only once at the far right edge
         // (`codemode-tools.tsx:161-177`, `timeline-next.css:760-769`).
-        let mut buf = String::from("(");
-        let mut spans: Vec<rune::Span> = vec![rune::Span::new(0, 1).color(p.faint)];
+        let mut inline_buf = String::new();
+        let (buf, mut spans) = match (show_inline, &mut label) {
+            (true, _) => (&mut inline_buf, Some(Vec::with_capacity(ci.mcp_args.len() * 3 + 2))),
+            (false, Some(lbl)) => {
+                lbl.push(' ');
+                (lbl, None)
+            }
+            (false, None) => (&mut inline_buf, None),
+        };
+        let push_span = |spans: &mut Option<Vec<ColorSpan>>, start: usize, end: usize, color| {
+            if let Some(v) = spans {
+                v.push(ColorSpan::new(start as u32, end as u32, color));
+            }
+        };
+        buf.push('(');
+        push_span(&mut spans, 0, 1, p.faint);
         for (idx, (k, preview)) in ci.mcp_args.iter().enumerate() {
             if idx > 0 {
                 let at = buf.len();
                 buf.push_str(", ");
-                spans.push(rune::Span::new(at, buf.len()).color(p.faint));
+                push_span(&mut spans, at, buf.len(), p.faint);
             }
             let key_at = buf.len();
             buf.push_str(k);
-            spans.push(rune::Span::new(key_at, buf.len()).color(p.muted));
+            if !k.is_empty() {
+                push_span(&mut spans, key_at, buf.len(), p.muted);
+            }
             let colon_at = buf.len();
             buf.push_str(": ");
-            spans.push(rune::Span::new(colon_at, buf.len()).color(p.faint));
+            push_span(&mut spans, colon_at, buf.len(), p.faint);
             buf.push_str(preview);
         }
         if arg_count > 3 {
             let at = buf.len();
             buf.push_str(", \u{2026}");
-            spans.push(rune::Span::new(at, buf.len()).color(p.faint));
+            push_span(&mut spans, at, buf.len(), p.faint);
         }
         let close_at = buf.len();
         buf.push(')');
-        spans.push(rune::Span::new(close_at, buf.len()).color(p.faint));
-        words = words.child(crate::style::align_baseline(
-            readable(
-                p,
-                text(buf)
-                    .key("codemode-inline-args")
-                    .dir(rune::Direction::Ltr)
-                    .font(CHIP_FONT)
-                    .color(p.text)
-                    .spans(spans)
-                    .truncate_fade(),
-            )
-            .shrink()
-            .min_w(0.0),
-            UI,
-            CHIP_FONT,
-        ));
+        push_span(&mut spans, close_at, buf.len(), p.faint);
+        if let Some(spans) = spans {
+            if let Some(lbl) = &mut label && !ci.mcp_args.is_empty() {
+                lbl.push(' ');
+                lbl.push_str(&inline_buf);
+            }
+            words = words.child(crate::style::align_baseline(
+                readable(
+                    p,
+                    text(inline_buf)
+                        .key("codemode-inline-args")
+                        .dir(rune::Direction::Ltr)
+                        .font(CHIP_FONT)
+                        .color(p.text)
+                        .color_spans_shared(Rc::from(spans))
+                        .truncate_fade(),
+                )
+                .shrink()
+                .min_w(0.0),
+                UI,
+                CHIP_FONT,
+            ));
+        }
     }
     if let Some(badge) = repeat_badge(p, repeat) {
         words = words.child(badge);
     }
-    let mut button = row()
-        .key(id)
+    let mut button = with_prefixed_key("tool-", c.id, |k| row().key(k))
         .h(28.0)
         .gap(6.0)
         .center_y()
@@ -346,7 +364,7 @@ fn mcp_trigger_button_face(p: &Pal, c: &Call, d: Display, expandable: bool, titl
         .min_w(0.0)
         .frame_motion(INSTANT)
         .child(words);
-    if expandable {
+    if let Some(mut label) = label {
         let a = el()
             .key("arrow")
             .w(16.0)
@@ -354,6 +372,10 @@ fn mcp_trigger_button_face(p: &Pal, c: &Call, d: Display, expandable: bool, titl
             .center()
             .frame_motion(INSTANT)
             .child(arrow(p, d.open()));
+        if let Some(rep) = repeat_label(repeat) {
+            label.push(' ');
+            label.push_str(&rep);
+        }
         button = button
             .child(if d.open() || crate::style::hover_none() {
                 a
@@ -361,7 +383,7 @@ fn mcp_trigger_button_face(p: &Pal, c: &Call, d: Display, expandable: bool, titl
                 a.group_opacity(0.0, 1.0)
             })
             .role("button")
-            .label(format!("{called} {}", c.name))
+            .label(label)
             .expanded(d.open())
             .radius(4.0)
             .focus_default(p)
@@ -401,13 +423,9 @@ fn mcp_params_card(p: &Pal, inp: &Value, copy_btn: El, large_body: &dyn Fn(&str)
                     Value::String(s) => s.clone(),
                     other => other.to_string(),
                 };
-                pills = pills.child(micro_badge(
-                    p,
-                    format!("pill-{idx}"),
-                    whisper_tint(p),
-                    p.border,
-                    text(s).font(CHIP_FONT).color(p.text),
-                ));
+                // `micro_badge` takes `impl Into<String>`; pass `""` and apply `El::key` inline.
+                let badge = micro_badge(p, "", whisper_tint(p), p.border, text(s).font(CHIP_FONT).color(p.text));
+                pills = pills.child(with_u64_key("pill-", idx as u64, |key| badge.key(key)));
             }
             pills
         } else if v.is_array() || v.is_object() {
@@ -429,7 +447,7 @@ fn mcp_params_card(p: &Pal, inp: &Value, copy_btn: El, large_body: &dyn Fn(&str)
                 .radius(4.0)
                 .fill(p.bg_base)
                 .clip_soft(0.0)
-                .child(crate::scroller::scroller(format!("json-{k}")).hidden(vp, inner))
+                .child(with_prefixed_key("json-", k.as_str(), |key| crate::scroller::scroller(key).hidden(vp, inner)))
                 .child(
                     el().key("border")
                         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -470,12 +488,12 @@ fn mcp_params_card(p: &Pal, inp: &Value, copy_btn: El, large_body: &dyn Fn(&str)
         .fill(p.layer1)
         .border(crate::scroller::border_width(0.5), p.border)
         .border_layout()
-        .hover_group()
+        .hover_group_focus()
         .child(grid)
         .child(
             el().key("copy")
                 .pin(None, Some(4.0), Some(4.0), None)
-                .child(copy_btn.group_opacity(0.0, 1.0)),
+                .child(crate::style::hover_reveal(copy_btn)),
         );
     // Open nested content starts the small gap below the trigger's 16 pt line (16 - 6 = 10 pt,
     // `timeline-next.css:479-484`, matching `tools/console.rs:62`).

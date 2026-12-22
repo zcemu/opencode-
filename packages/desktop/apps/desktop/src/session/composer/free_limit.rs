@@ -7,7 +7,7 @@
 //! never locks the composer.
 
 #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
-mod codemode_split;
+mod split;
 
 use opencode_ui::focus::FocusExt;
 
@@ -187,8 +187,9 @@ impl Feature<App> for FreeLimitFeature {
         builder.register_slot(&FREE_LIMIT);
         #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
         {
-            builder.add_setup("codemode_tools.waker", codemode_split::setup_waker);
-            builder.add_close("codemode_tools.close", codemode_split::on_close);
+            builder.add_setup("status_toasts.waker", split::setup_waker);
+            builder.add_setup("composer_undo.waker", super::undo::split::setup_waker);
+            builder.add_close("composer_undo.close", super::undo::split::on_close);
         }
     }
 }

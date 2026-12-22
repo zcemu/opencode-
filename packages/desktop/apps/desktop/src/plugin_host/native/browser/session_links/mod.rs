@@ -10,7 +10,6 @@ use std::sync::{Mutex, OnceLock};
 
 use opencode_kit::model::Message;
 use opencode_plugin_runtime::js::{Data, HostCtx, JsResult, Val, arg_str, arg_val, data_to_val, map};
-use rustc_hash::FxHashMap;
 use url::Url;
 
 use self::classify::{
@@ -41,7 +40,7 @@ struct CachedSession {
 #[derive(Default)]
 struct SessionLinksCache {
     order: VecDeque<String>,
-    entries: FxHashMap<String, CachedSession>,
+    entries: HashMap<String, CachedSession>,
 }
 
 static CACHE: OnceLock<Mutex<SessionLinksCache>> = OnceLock::new();
@@ -227,12 +226,12 @@ fn parse_visits(ctx: &mut HostCtx<'_>, val: Val) -> Vec<VisitInput> {
 /// Attaches `Browser.SessionLinks(sid, visits)` and `Browser.SessionLinkKey(url)` for the
 /// built-in browser plugin.
 pub(super) fn service_methods(ctx: &mut HostCtx<'_>, obj: Val) -> JsResult<()> {
-    builtin_method(ctx, obj, "SessionLinkKey", |ctx, args, what| {
+    builtin_method(ctx, obj, "SessionLinkKey", "Browser.SessionLinkKey", |ctx, args, what| {
         let url = arg_str(ctx, args, 0)?;
         let key = with_app(what, |app| Ok(session_link_key(&url, server_url(app))))?;
         Ok(ctx.new_str(&key))
     });
-    builtin_method(ctx, obj, "SessionLinks", |ctx, args, what| {
+    builtin_method(ctx, obj, "SessionLinks", "Browser.SessionLinks", |ctx, args, what| {
         let sid = arg_str(ctx, args, 0)?;
         let visits_val = arg_val(args, 1);
         cx::read(Dep::Browser);
