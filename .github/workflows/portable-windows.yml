@@ -448,10 +448,14 @@ jobs:
           $out = Join-Path $env:GITHUB_WORKSPACE 'portable-output'
           $stage = Join-Path $out 'stage'
 
-          foreach ($forbidden in @('PROFILE', 'BIN')) {
-            $badPath = Join-Path $stage $forbidden
-            if (Test-Path -LiteralPath $badPath) {
-              throw "Unexpected folder in stage (must NOT be bundled): $forbidden"
+          foreach ($runtimeDir in @('PROFILE', 'BIN')) {
+            $dirPath = Join-Path $stage $runtimeDir
+            if (Test-Path -LiteralPath $dirPath) {
+              Write-Host "Removing build-time generated folder from stage: $runtimeDir"
+              Remove-Item -LiteralPath $dirPath -Recurse -Force
+            }
+            if (Test-Path -LiteralPath $dirPath) {
+              throw "Failed to remove runtime folder from stage: $runtimeDir"
             }
           }
 
